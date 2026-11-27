@@ -125,14 +125,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
     const at::Tensor& mixes,
     const at::Tensor& hc_scale,
     const at::Tensor& hc_base,
-    double hc_mult,
+    int64_t hc_mult,
     int64_t sinkhorn_iters,
     double eps) {
   CHECK_LAST_DIM_CONTIGUOUS_INPUT(mixes);
   TORCH_CHECK(mixes.dim() >= 1, "mixes must be at least 1D");
   const int64_t D = mixes.size(-1);
-  const int64_t K = static_cast<int64_t>(std::round(std::sqrt(static_cast<double>(D + 1)))) - 1;
-  TORCH_CHECK(K > 0 && 2 * K + K * K == D, "Invalid mixes last dim: ", D);
+  const int64_t K = hc_mult;
+  TORCH_CHECK(K > 0 && 2 * K + K * K == D, "Invalid mixes last dim: ", D, " for hc_mult: ", K);
   TORCH_CHECK(hc_scale.numel() == 3, "hc_scale must have 3 elements");
   TORCH_CHECK(hc_base.numel() == D, "hc_base numel mismatch");
 
@@ -160,7 +160,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
   const float s_pre = scale_ptr[0];
   const float s_post = scale_ptr[1];
   const float s_comb = scale_ptr[2];
-  const float mult_f = static_cast<float>(hc_mult);
+  constexpr float kPostMult = 2.0f;
   const float eps_f = static_cast<float>(eps);
 
   float* pre_ptr = pre.data_ptr<float>();
@@ -182,7 +182,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
               p_pre[k] = 1.0f / (1.0f + std::exp(-zp)) + eps_f;
 
               float zq = static_cast<float>(m_row[K + k]) * s_post + base_ptr[K + k];
-              p_post[k] = (1.0f / (1.0f + std::exp(-zq))) * mult_f;
+              p_post[k] = (1.0f / (1.0f + std::exp(-zq))) * kPostMult;
             }
 
             // Row-wise softmax(-1) + eps

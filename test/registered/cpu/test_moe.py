@@ -172,7 +172,7 @@ class TestFusedExperts:
         """Correction bias changes the chosen experts, not their probabilities."""
         logits = torch.tensor([[-100.0, -2.0, 0.0, 2.0, 100.0]])
         bias = torch.tensor([0.0, 20.0, 0.0, 20.0, -20.0])
-        weights, ids = kernel.dsv41_sqrtsoftplus_topk_cpu(logits, bias, 2, renormalize)
+        weights, ids = kernel.sqrtsoftplus_topk_cpu(logits, bias, 2, renormalize)
         assert set(ids[0].tolist()) == {1, 3}
         expected = torch.nn.functional.softplus(logits).sqrt().gather(1, ids.long())
         if renormalize:

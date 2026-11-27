@@ -102,35 +102,17 @@ void fused_qk_norm_rope_cpu(
     const at::Tensor& cos_sin_cache,
     int64_t rotary_dim);
 
+// mhc
 std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
     const at::Tensor& mixes,
     const at::Tensor& scale,
     const at::Tensor& base,
-    double hc_mult,
+    int64_t hc_mult,
     int64_t sinkhorn_iters,
     double eps);
 at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre, int64_t hc);
 at::Tensor
 mhc_post_cpu(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_mix, const at::Tensor& comb);
-void dsv4_norm_rope_cpu(
-    at::Tensor& input,
-    const std::optional<at::Tensor>& weight,
-    const at::Tensor& freqs_cis,
-    const at::Tensor& positions,
-    std::optional<double> eps,
-    bool inverse);
-std::tuple<at::Tensor, at::Tensor> dsv41_sqrtsoftplus_topk_cpu(
-    const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize);
-void dsv4_pack_fp4_index_k_cpu(const at::Tensor& input, at::Tensor& cache, const at::Tensor& loc, int64_t page_size);
-at::Tensor dsv4_gather_dequant_fp4_index_k_cpu(const at::Tensor& cache, const at::Tensor& slots, int64_t page_size);
-at::Tensor dsv41_sparse_attention_cpu(
-    const at::Tensor& q,
-    const at::Tensor& swa_cache,
-    const at::Tensor& extra_cache,
-    const at::Tensor& swa_slots,
-    const at::Tensor& extra_slots,
-    const at::Tensor& attn_sink,
-    double scaling);
 
 // fused_qk_rmsnorm
 std::tuple<at::Tensor, at::Tensor> fused_qk_rmsnorm_cpu(
@@ -285,6 +267,8 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     int64_t num_fused_shared_experts,
     std::optional<double> routed_scaling_factor,
     std::optional<at::Tensor> num_token_non_padded);
+std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
+    const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize);
 
 // attention
 void decode_attention_cpu(
@@ -331,6 +315,15 @@ void extend_attention_cpu(
     std::optional<at::Tensor> sinks,
     std::optional<at::Tensor> tree_mask,
     bool is_causal = true);
+
+at::Tensor sparse_attention_cpu(
+    const at::Tensor& q,
+    const at::Tensor& swa_cache,
+    const at::Tensor& extra_cache,
+    const at::Tensor& swa_slots,
+    const at::Tensor& extra_slots,
+    const at::Tensor& attn_sink,
+    double scaling);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -593,6 +586,13 @@ void apply_rotary_emb_cpu(
     const at::Tensor& freqs_cis,
     const at::Tensor& positions,
     bool inverse);
+void rmsnorm_rope_cpu(
+    at::Tensor& input,
+    const std::optional<at::Tensor>& weight,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    std::optional<double> eps,
+    bool inverse);
 
 // multidimensional rope
 void apply_multidimensional_rope_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
@@ -684,6 +684,8 @@ void store_cache_cpu(
 
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
+void store_fp4_index_k_cpu(const at::Tensor& input, at::Tensor& cache, const at::Tensor& loc, int64_t page_size);
+at::Tensor gather_dequant_fp4_index_k_cpu(const at::Tensor& cache, const at::Tensor& slots, int64_t page_size);
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
@@ -734,32 +736,15 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fused_qk_norm_rope_cpu(Tensor(a!) q, Tensor(b!) k, Tensor q_weight, Tensor k_weight, float eps, "
       "bool is_neox, Tensor position_ids, Tensor cos_sin_cache, int rotary_dim) -> ()");
   m.impl("fused_qk_norm_rope_cpu", torch::kCPU, &fused_qk_norm_rope_cpu);
+  // mhc
   m.def(
-      "dsv4_hc_split_sinkhorn_cpu(Tensor mixes, Tensor scale, Tensor base, float hc_mult, int sinkhorn_iters, "
+      "hc_split_sinkhorn_cpu(Tensor mixes, Tensor scale, Tensor base, int hc_mult, int sinkhorn_iters, "
       "float eps) -> (Tensor, Tensor, Tensor)");
-  m.impl("dsv4_hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
-  m.def("dsv4_hc_combine_cpu(Tensor x_flat, Tensor pre, int hc) -> Tensor");
-  m.impl("dsv4_hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
+  m.impl("hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
+  m.def("hc_combine_cpu(Tensor x_flat, Tensor pre, int hc) -> Tensor");
+  m.impl("hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
   m.def("mhc_post_cpu(Tensor x, Tensor residual, Tensor post_mix, Tensor comb) -> Tensor");
   m.impl("mhc_post_cpu", torch::kCPU, &mhc_post_cpu);
-  m.def("dsv4_hc_post_cpu(Tensor x, Tensor residual, Tensor post_mix, Tensor comb) -> Tensor");
-  m.impl("dsv4_hc_post_cpu", torch::kCPU, &mhc_post_cpu);
-  m.def(
-      "dsv4_norm_rope_cpu(Tensor(a!) input, Tensor? weight, Tensor freqs_cis, "
-      "Tensor positions, float? eps=None, bool inverse=False) -> ()");
-  m.impl("dsv4_norm_rope_cpu", torch::kCPU, &dsv4_norm_rope_cpu);
-  m.def(
-      "dsv41_sqrtsoftplus_topk_cpu(Tensor logits, Tensor? bias, int topk, "
-      "bool renormalize=False) -> (Tensor, Tensor)");
-  m.impl("dsv41_sqrtsoftplus_topk_cpu", torch::kCPU, &dsv41_sqrtsoftplus_topk_cpu);
-  m.def("dsv4_pack_fp4_index_k_cpu(Tensor input, Tensor(a!) cache, Tensor loc, int page_size) -> ()");
-  m.impl("dsv4_pack_fp4_index_k_cpu", torch::kCPU, &dsv4_pack_fp4_index_k_cpu);
-  m.def("dsv4_gather_dequant_fp4_index_k_cpu(Tensor cache, Tensor slots, int page_size) -> Tensor");
-  m.impl("dsv4_gather_dequant_fp4_index_k_cpu", torch::kCPU, &dsv4_gather_dequant_fp4_index_k_cpu);
-  m.def(
-      "dsv41_sparse_attention_cpu(Tensor q, Tensor swa_cache, Tensor extra_cache, "
-      "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling) -> Tensor");
-  m.impl("dsv41_sparse_attention_cpu", torch::kCPU, &dsv41_sparse_attention_cpu);
   m.def(
       "fused_qk_rmsnorm_cpu(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, float eps) -> "
       "(Tensor, Tensor)");
@@ -892,6 +877,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "renormalize, int num_expert_group, int topk_group, int num_fused_shared_experts, float? routed_scaling_factor, "
       "Tensor? num_token_non_padded) -> (Tensor, Tensor)");
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
+  m.def(
+      "sqrtsoftplus_topk_cpu(Tensor logits, Tensor? bias, int topk, "
+      "bool renormalize=False) -> (Tensor, Tensor)");
+  m.impl("sqrtsoftplus_topk_cpu", torch::kCPU, &sqrtsoftplus_topk_cpu);
 
   // decode
   m.def(
@@ -910,6 +899,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "sliding_window_size, Tensor? "
       "encoder_lens, Tensor? sinks, Tensor? tree_mask=None, bool is_causal=True) -> ()");
   m.impl("extend_attention_cpu", torch::kCPU, &extend_attention_cpu);
+  m.def(
+      "sparse_attention_cpu(Tensor q, Tensor swa_cache, Tensor extra_cache, "
+      "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling) -> Tensor");
+  m.impl("sparse_attention_cpu", torch::kCPU, &sparse_attention_cpu);
 
   // flash attn
   m.def(
@@ -1095,6 +1088,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "apply_rotary_emb_cpu(Tensor(a!) query, Tensor(b!)? key, Tensor freqs_cis, Tensor positions, "
       "bool inverse=False) -> ()");
   m.impl("apply_rotary_emb_cpu", torch::kCPU, &apply_rotary_emb_cpu);
+  m.def(
+      "rmsnorm_rope_cpu(Tensor(a!) input, Tensor? weight, Tensor freqs_cis, "
+      "Tensor positions, float? eps=None, bool inverse=False) -> ()");
+  m.impl("rmsnorm_rope_cpu", torch::kCPU, &rmsnorm_rope_cpu);
 
   // multidimensional rope
   m.def("apply_multidimensional_rope_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin) -> ()");
@@ -1157,6 +1154,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // raw base pointers), which schema-level alias annotations cannot express.
   m.def("copy_all_layer_kv_cache_cpu(Tensor data_ptrs, Tensor strides, Tensor tgt_loc, Tensor src_loc) -> ()");
   m.impl("copy_all_layer_kv_cache_cpu", torch::kCPU, &copy_all_layer_kv_cache_cpu);
+  m.def("store_fp4_index_k_cpu(Tensor input, Tensor(a!) cache, Tensor loc, int page_size) -> ()");
+  m.impl("store_fp4_index_k_cpu", torch::kCPU, &store_fp4_index_k_cpu);
+  m.def("gather_dequant_fp4_index_k_cpu(Tensor cache, Tensor slots, int page_size) -> Tensor");
+  m.impl("gather_dequant_fp4_index_k_cpu", torch::kCPU, &gather_dequant_fp4_index_k_cpu);
 }
 
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {

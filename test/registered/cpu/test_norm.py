@@ -643,17 +643,17 @@ class TestDeepseekV4MHC:
         view = storage[:, ::2]
         freqs = torch.polar(torch.ones(8, 3), torch.randn(8, 3, generator=generator))
         positions = torch.tensor([0, 3, 7])
-        torch.ops.sgl_kernel.dsv4_norm_rope_cpu(
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(
             view, None, freqs, positions, None, False
         )
         torch.testing.assert_close(storage[:, 1::2], original[:, 1::2])
         torch.testing.assert_close(view[..., :-6], original[:, ::2, :-6])
-        torch.ops.sgl_kernel.dsv4_norm_rope_cpu(
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(
             view, None, freqs, positions, None, True
         )
         torch.testing.assert_close(storage, original)
         with pytest.raises(RuntimeError, match="position out of range"):
-            torch.ops.sgl_kernel.dsv4_norm_rope_cpu(
+            torch.ops.sgl_kernel.rmsnorm_rope_cpu(
                 view, None, freqs, torch.tensor([0, 3, 8]), None, False
             )
 
@@ -689,7 +689,7 @@ class TestDeepseekV4MHC:
         torch.testing.assert_close(
             x, (residual.float() * pre[:, 0, :, None]).sum(1).bfloat16()
         )
-        actual = torch.ops.sgl_kernel.dsv4_hc_post_cpu(
+        actual = torch.ops.sgl_kernel.mhc_post_cpu(
             x, residual, post[:, 0].contiguous(), comb[:, 0].contiguous()
         )
         expected = (
@@ -716,7 +716,7 @@ class TestDeepseekV4MHC:
         attn_sink = torch.randn(h, generator=generator, dtype=torch.float32)
         scale = d**-0.5
 
-        actual = torch.ops.sgl_kernel.dsv41_sparse_attention_cpu(
+        actual = torch.ops.sgl_kernel.sparse_attention_cpu(
             q, swa_cache, extra_cache, swa_slots, extra_slots, attn_sink, scale
         )
         expected = torch.zeros_like(q, dtype=torch.float32)
@@ -736,8 +736,8 @@ class TestDeepseekV4MHC:
         cache = torch.zeros((2, page_size * 68), dtype=torch.uint8)
         raw_k = torch.tensor((0.0, 0.5, -1.5, 6.0), dtype=torch.bfloat16).repeat(3, 32)
         locs = torch.tensor((1, 65, -1), dtype=torch.int64)
-        torch.ops.sgl_kernel.dsv4_pack_fp4_index_k_cpu(raw_k, cache, locs, page_size)
-        restored = torch.ops.sgl_kernel.dsv4_gather_dequant_fp4_index_k_cpu(
+        torch.ops.sgl_kernel.store_fp4_index_k_cpu(raw_k, cache, locs, page_size)
+        restored = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(
             cache, torch.tensor((1, 65), dtype=torch.int64), page_size
         )
         torch.testing.assert_close(restored, raw_k[:2], atol=0, rtol=0)

@@ -814,7 +814,7 @@ class DeepSeekV4IndexerPool(KVCache):
         cache_k: torch.Tensor,
     ) -> None:
         if not cache_k.is_cuda:
-            torch.ops.sgl_kernel.dsv4_pack_fp4_index_k_cpu(
+            torch.ops.sgl_kernel.store_fp4_index_k_cpu(
                 cache_k,
                 self.index_k_with_scale_buffer[layer_id - self.start_layer],
                 loc,
@@ -2485,7 +2485,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     q[..., -self.qk_rope_head_dim :], None, freqs_cis, positions
                 )
             kv_fp32 = kv.float().contiguous()
-            torch.ops.sgl_kernel.dsv4_norm_rope_cpu(
+            torch.ops.sgl_kernel.rmsnorm_rope_cpu(
                 kv_fp32, kv_weight, freqs_cis, positions, float(eps), False
             )
             return self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv_fp32)

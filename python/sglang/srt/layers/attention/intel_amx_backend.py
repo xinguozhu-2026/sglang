@@ -477,9 +477,9 @@ class IntelAMXAttnBackend(AttentionBackend):
         )
         self.swa_out_cache_loc = None
         self._dsv4_meta: dict | None = None
-        self.dsv4_sparse_attn_fwd = torch.ops.sgl_kernel.dsv41_sparse_attention_cpu
+        self.dsv4_sparse_attn_fwd = torch.ops.sgl_kernel.sparse_attention_cpu
         self.dsv4_dequant_index_k_fwd = (
-            torch.ops.sgl_kernel.dsv4_gather_dequant_fp4_index_k_cpu
+            torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu
         )
         return True
 
