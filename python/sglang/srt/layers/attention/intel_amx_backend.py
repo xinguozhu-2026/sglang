@@ -478,9 +478,7 @@ class IntelAMXAttnBackend(AttentionBackend):
         self.swa_out_cache_loc = None
         self._dsv4_meta: dict | None = None
         self.dsv4_sparse_attn_fwd = torch.ops.sgl_kernel.sparse_attention_cpu
-        self.dsv4_dequant_index_k_fwd = (
-            torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu
-        )
+        self.dsv4_fp4_indexer_logits = torch.ops.sgl_kernel.fp4_indexer_logits_cpu
         return True
 
     def _init_dsv4_forward_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -633,14 +631,12 @@ class IntelAMXAttnBackend(AttentionBackend):
         pool = self.token_to_kv_pool
         idx_buf = pool.get_index_k_with_scale_buffer(layer.layer_id)
         idx_page_size = pool.get_index_k_page_size(ratio)
-        req_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        req_slots: dict[int, torch.Tensor] = {}
         for request, max_len in max_len_per_req.items():
             if max_len > 0:
-                all_slots = self._dsv4_compressed_slots(request, max_len, ratio)
-                all_keys = self.dsv4_dequant_index_k_fwd(
-                    idx_buf, all_slots, idx_page_size
+                req_slots[request] = self._dsv4_compressed_slots(
+                    request, max_len, ratio
                 )
-                req_cache[request] = (all_slots, all_keys)
 
         n_rows = len(req_list)
         r0 = 0
@@ -662,14 +658,48 @@ class IntelAMXAttnBackend(AttentionBackend):
                 tile_max_len = max(tile_max_len, (pos_list[r1] + 1) // ratio)
                 r1 += 1
 
-            all_slots, all_keys = req_cache[request]
-            tile_scores = indexer.scores(
-                query[r0:r1], all_keys[:tile_max_len], weights[r0:r1]
+            all_slots = req_slots[request]
+            # Fast single-row candidate-filtered decode: only scan candidate slots in MXFP4 cache!
+            if indexer.uses_candidates and (r1 - r0) == 1:
+                candidates = meta["candidates"]
+                assert candidates is not None, (
+                    "CSA2 candidate source has not run yet"
+                )
+                length = len0
+                cand_blocks = candidates[r0]
+                if cand_blocks.numel() * indexer.candidate_block_size < length:
+                    bs = indexer.candidate_block_size
+                    cand_pos = (
+                        cand_blocks[:, None] * bs
+                        + torch.arange(bs, dtype=torch.long)
+                    ).reshape(-1)
+                    cand_pos = cand_pos[(cand_pos >= 0) & (cand_pos < length)]
+                    if cand_pos.numel() > 0:
+                        cand_slots = all_slots[cand_pos]
+                        cand_scores = self.dsv4_fp4_indexer_logits(
+                            query[r0:r1],
+                            weights[r0:r1],
+                            idx_buf,
+                            cand_slots,
+                            idx_page_size,
+                        ).select(0, 0)
+                        count = min(self.dsv4_topk, cand_pos.numel())
+                        indices = cand_scores.topk(count, sorted=False).indices
+                        selected[r0, :count] = cand_slots[indices]
+                    r0 = r1
+                    continue
+
+            tile_scores = self.dsv4_fp4_indexer_logits(
+                query[r0:r1],
+                weights[r0:r1],
+                idx_buf,
+                all_slots[:tile_max_len],
+                idx_page_size,
             )
             for local_i, row in enumerate(range(r0, r1)):
                 length = (pos_list[row] + 1) // ratio
                 slots = all_slots[:length]
-                scores = tile_scores.select(0, local_i)[:length].clone()
+                scores = tile_scores.select(0, local_i)[:length]
                 if indexer.is_candidate_source:
                     published[row] = select_candidate_block_ids(
                         scores.unsqueeze(0),

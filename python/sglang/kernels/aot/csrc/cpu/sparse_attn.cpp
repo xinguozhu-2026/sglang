@@ -761,3 +761,250 @@ at::Tensor sparse_attention_cpu(
   });
   return out_f.to(out.scalar_type());
 }
+
+namespace {
+
+#if defined(CPU_CAPABILITY_AVX512) && defined(__AVX512BF16__)
+// Pack up to 32 MXFP4 index keys (128 dims = 64B payload + 4B UE8M0 scale = 68B/tok)
+// directly into L1-resident K_vnni [64, 32, 2] BF16 for AMX brgemm (ldb = 32).
+inline void pack_mxfp4_index_k_tile_amx(
+    at::BFloat16* __restrict__ K_vnni,
+    const uint8_t* __restrict__ cache_ptr,
+    int64_t row_bytes,
+    int64_t max_pages,
+    int64_t page_size,
+    const int64_t* __restrict__ slots,
+    int64_t bn) {
+  constexpr int64_t kIdxBlockN = 32;
+  const int64_t scale_base = page_size * 64;
+
+  for (int64_t nb = 0; nb < 2; ++nb) {
+    const int64_t n_start = nb * 16;
+    const int64_t n_valid = std::clamp<int64_t>(bn - n_start, 0, 16);
+    if (n_valid == 0) {
+      for (int64_t k2 = 0; k2 < 64; ++k2) {
+        _mm512_storeu_si512(K_vnni + k2 * kIdxBlockN * 2 + n_start * 2, _mm512_setzero_si512());
+      }
+      continue;
+    }
+
+    // Resolve payload & scale pointers once for these <=16 slots
+    const uint8_t* pay_ptrs[16];
+    const uint8_t* scl_ptrs[16];
+    for (int64_t n = 0; n < n_valid; ++n) {
+      const int64_t slot = slots[n_start + n];
+      if (slot >= 0 && (slot / page_size) < max_pages) {
+        const int64_t page = slot / page_size;
+        const int64_t off = slot % page_size;
+        const uint8_t* page_ptr = cache_ptr + page * row_bytes;
+        pay_ptrs[n] = page_ptr + off * 64;
+        scl_ptrs[n] = page_ptr + scale_base + off * 4;
+      } else {
+        pay_ptrs[n] = nullptr;
+        scl_ptrs[n] = nullptr;
+      }
+    }
+
+    // 4 blocks of 32 dims = 128 dims
+    for (int64_t kb = 0; kb < 4; ++kb) {
+      __m512i v[16];
+      for (int64_t n = 0; n < n_valid; ++n) {
+        if (pay_ptrs[n] != nullptr) {
+          v[n] = dequant_mxfp4_32_to_bf16_avx512(pay_ptrs[n] + kb * 16, scl_ptrs[n][kb]);
+        } else {
+          v[n] = _mm512_setzero_si512();
+        }
+      }
+      for (int64_t n = n_valid; n < 16; ++n) {
+        v[n] = _mm512_setzero_si512();
+      }
+      transpose_16x16_32bit(v);
+      at::BFloat16* k_dst = K_vnni + (kb * 16) * kIdxBlockN * 2 + n_start * 2;
+      for (int64_t k = 0; k < 16; ++k) {
+        _mm512_storeu_si512(k_dst + k * kIdxBlockN * 2, v[k]);
+      }
+    }
+  }
+}
+
+void fp4_indexer_logits_amx_bf16(
+    float* __restrict__ out_ptr,
+    const at::BFloat16* __restrict__ q_ptr,
+    const float* __restrict__ w_ptr,
+    const uint8_t* __restrict__ cache_ptr,
+    int64_t row_bytes,
+    int64_t max_pages,
+    const int64_t* __restrict__ slot_ptr,
+    int64_t T,
+    int64_t H,
+    int64_t L,
+    int64_t page_size) {
+  constexpr int64_t kIdxBlockN = 32;
+  constexpr int64_t kIdxBlockT = 16;
+  const int64_t TB = (T + kIdxBlockT - 1) / kIdxBlockT;
+  const int64_t NB = (L + kIdxBlockN - 1) / kIdxBlockN;
+
+  at::parallel_for(0, TB * NB, 1, [&](int64_t begin, int64_t end) {
+    alignas(64) at::BFloat16 K_vnni[64 * kIdxBlockN * 2];  // 8 KB L1-resident
+    std::vector<float> S_buf(static_cast<size_t>(H * kIdxBlockN));
+    const __m512 zero_v = _mm512_setzero_ps();
+
+    for (int64_t task = begin; task < end; ++task) {
+      const int64_t tb = task / NB;
+      const int64_t nb = task % NB;
+      const int64_t t0 = tb * kIdxBlockT;
+      const int64_t t1 = std::min<int64_t>(T, t0 + kIdxBlockT);
+      const int64_t n0 = nb * kIdxBlockN;
+      const int64_t bn = std::min<int64_t>(kIdxBlockN, L - n0);
+
+      // Prefetch next key chunk's 68B MXFP4 rows
+      if (nb + 1 < NB) {
+        const int64_t pf_n0 = (nb + 1) * kIdxBlockN;
+        const int64_t pf_bn = std::min<int64_t>(kIdxBlockN, L - pf_n0);
+        const int64_t scale_base = page_size * 64;
+        for (int64_t j = 0; j < pf_bn; ++j) {
+          const int64_t s = slot_ptr[pf_n0 + j];
+          if (s >= 0 && (s / page_size) < max_pages) {
+            const char* p = reinterpret_cast<const char*>(cache_ptr + (s / page_size) * row_bytes);
+            _mm_prefetch(p + (s % page_size) * 64, _MM_HINT_T0);
+            _mm_prefetch(p + scale_base + (s % page_size) * 4, _MM_HINT_T0);
+          }
+        }
+      }
+
+      // 1. Dequantize + VNNI-pack 32 MXFP4 keys once, reuse across all t in [t0, t1)
+      pack_mxfp4_index_k_tile_amx(K_vnni, cache_ptr, row_bytes, max_pages, page_size, slot_ptr + n0, bn);
+
+      const __mmask16 mask0 = (bn >= 16) ? static_cast<__mmask16>(0xFFFF) : static_cast<__mmask16>((1u << bn) - 1u);
+      const __mmask16 mask1 = (bn <= 16) ? static_cast<__mmask16>(0)
+                                         : ((bn >= 32) ? static_cast<__mmask16>(0xFFFF)
+                                                       : static_cast<__mmask16>((1u << (bn - 16)) - 1u));
+
+      for (int64_t t = t0; t < t1; ++t) {
+        // 2. AMX brgemm: Q[t] [H, 128] @ K_vnni [64, 32, 2] -> S_buf [H, 32]
+        at::native::cpublas::brgemm(
+            /* M     */ H,
+            /* N     */ kIdxBlockN,
+            /* K     */ 128,
+            /* lda   */ 128,
+            /* ldb   */ kIdxBlockN,
+            /* ldc   */ kIdxBlockN,
+            /* add_C */ false,
+            /* A     */ q_ptr + t * H * 128,
+            /* B     */ K_vnni,
+            /* C     */ S_buf.data());
+
+        // 3. Fused AVX512 ReLU + weighted head sum directly from S_buf in L1
+        const float* w_row = w_ptr + t * H;
+        __m512 acc0 = zero_v;
+        __m512 acc1 = zero_v;
+        for (int64_t h = 0; h < H; ++h) {
+          const __m512 wh = _mm512_set1_ps(w_row[h]);
+          const float* s_row = S_buf.data() + h * kIdxBlockN;
+          acc0 = _mm512_fmadd_ps(wh, _mm512_max_ps(_mm512_loadu_ps(s_row), zero_v), acc0);
+          acc1 = _mm512_fmadd_ps(wh, _mm512_max_ps(_mm512_loadu_ps(s_row + 16), zero_v), acc1);
+        }
+        float* dst = out_ptr + t * L + n0;
+        if (bn == kIdxBlockN) {
+          _mm512_storeu_ps(dst, acc0);
+          _mm512_storeu_ps(dst + 16, acc1);
+        } else {
+          _mm512_mask_storeu_ps(dst, mask0, acc0);
+          if (bn > 16) {
+            _mm512_mask_storeu_ps(dst + 16, mask1, acc1);
+          }
+        }
+      }
+    }
+    at::native::cpublas::brgemm_release();
+  });
+}
+#endif
+
+}  // anonymous namespace
+
+at::Tensor fp4_indexer_logits_cpu(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& index_k_cache,
+    const at::Tensor& slots,
+    int64_t page_size) {
+  CHECK_INPUT(q);
+  CHECK_DIM(3, q);
+  CHECK_EQ(q.size(2), 128);
+  CHECK_DIM(2, weights);
+  CHECK_EQ(weights.size(0), q.size(0));
+  CHECK_EQ(weights.size(1), q.size(1));
+  CHECK_DIM(2, index_k_cache);
+  TORCH_CHECK(index_k_cache.scalar_type() == at::kByte, "index_k_cache must be uint8");
+
+  const int64_t T = q.size(0);
+  const int64_t H = q.size(1);
+  at::Tensor slots_i64 = slots.to(at::kLong).contiguous();
+  const int64_t L = slots_i64.numel();
+  at::Tensor out = at::empty({T, L}, q.options().dtype(at::kFloat));
+  if (T == 0 || L == 0) {
+    return out;
+  }
+
+  at::Tensor w_f32 = weights.to(at::kFloat).contiguous();
+
+#if defined(CPU_CAPABILITY_AVX512) && defined(__AVX512BF16__)
+  at::Tensor q_bf16 = (q.scalar_type() == at::kBFloat16) ? q.contiguous() : q.to(at::kBFloat16).contiguous();
+  fp4_indexer_logits_amx_bf16(
+      out.data_ptr<float>(),
+      q_bf16.const_data_ptr<at::BFloat16>(),
+      w_f32.const_data_ptr<float>(),
+      index_k_cache.const_data_ptr<uint8_t>(),
+      index_k_cache.stride(0),
+      index_k_cache.size(0),
+      slots_i64.const_data_ptr<int64_t>(),
+      T,
+      H,
+      L,
+      page_size);
+  return out;
+#else
+  at::Tensor q_f32 = q.to(at::kFloat).contiguous();
+  const float* q_ptr = q_f32.const_data_ptr<float>();
+  const float* w_ptr = w_f32.const_data_ptr<float>();
+  const uint8_t* cache_ptr = index_k_cache.const_data_ptr<uint8_t>();
+  const int64_t row_bytes = index_k_cache.stride(0);
+  const int64_t max_pages = index_k_cache.size(0);
+  const int64_t* slot_ptr = slots_i64.const_data_ptr<int64_t>();
+  float* out_ptr = out.data_ptr<float>();
+
+  at::parallel_for(0, L, 0, [&](int64_t begin, int64_t end) {
+    float k_f32[128];
+    for (int64_t j = begin; j < end; ++j) {
+      const int64_t slot = slot_ptr[j];
+      if (slot < 0 || (slot / page_size) >= max_pages) {
+        for (int64_t t = 0; t < T; ++t) out_ptr[t * L + j] = 0.0f;
+        continue;
+      }
+      const uint8_t* page_ptr = cache_ptr + (slot / page_size) * row_bytes;
+      const uint8_t* pay = page_ptr + (slot % page_size) * 64;
+      const uint8_t* scl = page_ptr + page_size * 64 + (slot % page_size) * 4;
+      for (int64_t blk = 0; blk < 4; ++blk) {
+        const float s = ue8m0_to_float(scl[blk]);
+        for (int64_t b = 0; b < 16; ++b) {
+          const uint8_t bv = pay[blk * 16 + b];
+          k_f32[blk * 32 + 2 * b] = decode_e2m1_nibble(bv) * s;
+          k_f32[blk * 32 + 2 * b + 1] = decode_e2m1_nibble(bv >> 4) * s;
+        }
+      }
+      for (int64_t t = 0; t < T; ++t) {
+        float acc = 0.0f;
+        for (int64_t h = 0; h < H; ++h) {
+          const float* qr = q_ptr + (t * H + h) * 128;
+          float dot = 0.0f;
+          for (int64_t d = 0; d < 128; ++d) dot += qr[d] * k_f32[d];
+          if (dot > 0.0f) acc += w_ptr[t * H + h] * dot;
+        }
+        out_ptr[t * L + j] = acc;
+      }
+    }
+  });
+  return out;
+#endif
+}

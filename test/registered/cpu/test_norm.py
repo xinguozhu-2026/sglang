@@ -847,6 +847,51 @@ class TestDeepseekV4MHC:
                 expected[row] = probs @ kv_cat
             torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
 
+    def test_fp4_indexer_logits_amx_and_rope_fake_quant_fp4(self):
+        """Verify fused AMX MXFP4 indexer logits (68B/tok) and AVX512 rope_fake_quant_fp4."""
+        from sglang.kernels.ops.quantization.fp4_fake_quant import (
+            fake_quant_compressed_kv,
+            fake_quant_fp4,
+        )
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
+
+        gen = torch.Generator().manual_seed(99)
+        page_size = 64
+        num_pages = 10
+        n_keys = 517
+        cache = torch.zeros((num_pages, page_size * 68), dtype=torch.uint8)
+        raw_k = torch.randn(n_keys, 128, generator=gen, dtype=torch.bfloat16)
+        locs = torch.arange(1, n_keys + 1, dtype=torch.int64)
+        torch.ops.sgl_kernel.store_fp4_index_k_cpu(raw_k, cache, locs, page_size)
+        deq_k = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(cache, locs, page_size)
+
+        for t in (1, 19):
+            q = torch.randn(t, 32, 128, generator=gen, dtype=torch.bfloat16) * 0.5
+            w = torch.randn(t, 32, generator=gen, dtype=torch.bfloat16)
+            actual = torch.ops.sgl_kernel.fp4_indexer_logits_cpu(
+                q, w, cache, locs, page_size
+            )
+            dots = torch.einsum("bhd,nd->bhn", q.float(), deq_k.float())
+            expected = (dots.relu() * w.float().unsqueeze(-1)).sum(dim=1)
+            torch.testing.assert_close(actual, expected, atol=2e-1, rtol=2e-2)
+
+        # Verify rope_fake_quant_fp4_cpu for both indexer (per-32 UE8M0) and compressed KV (per-16 E4M3)
+        freqs = torch.polar(torch.ones(16, 32), torch.randn(16, 32, generator=gen))
+        positions = torch.tensor([0, 4, 9, 15], dtype=torch.int64)
+        x_q = torch.randn(4, 32, 128, generator=gen, dtype=torch.bfloat16)
+        actual_q = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(
+            x_q, freqs, 64, False, positions
+        )
+        expected_q = fake_quant_fp4(rope_tail(x_q, freqs[positions], 64))
+        torch.testing.assert_close(actual_q, expected_q, atol=0, rtol=0)
+
+        x_c = torch.randn(4, 512, generator=gen, dtype=torch.bfloat16)
+        actual_c = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(
+            x_c, freqs[positions], 64, True, None
+        )
+        expected_c = fake_quant_compressed_kv(rope_tail(x_c, freqs[positions], 64))
+        torch.testing.assert_close(actual_c, expected_c, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

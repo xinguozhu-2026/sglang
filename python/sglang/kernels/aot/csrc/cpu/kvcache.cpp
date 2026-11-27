@@ -629,3 +629,173 @@ void rmsnorm_rope_store_kv_cpu(
             q_stride_h);
       });
 }
+
+namespace {
+
+inline void fake_quant_fp4_row_f32(float* __restrict__ v, int64_t D, bool compressed_kv) {
+  const auto& e4m3_lut = e4m3_to_f32_lut();
+  static constexpr float kE2M1Lut[16] = {
+      0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  constexpr float kAmaxFloor = 6.0f * 1.1754943508222875e-38f;
+  constexpr float kMinE4M3Scale = 1.0f / 512.0f;
+
+#if defined(CPU_CAPABILITY_AVX512)
+  const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+  static const __m512 kLutV = _mm512_setr_ps(
+      0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f);
+
+  if (compressed_kv) {
+    // Per-16 E4M3 scale
+    for (int64_t d = 0; d < D; d += 16) {
+      __m512 x = _mm512_loadu_ps(v + d);
+      const float amax = _mm512_reduce_max_ps(_mm512_andnot_ps(sign_mask, x));
+      const at::Float8_e4m3fn s_fp8(std::clamp(amax * (1.0f / 6.0f), kMinE4M3Scale, 448.0f));
+      const float s = e4m3_lut[s_fp8.x];
+      const __m512 sv = _mm512_set1_ps(s);
+      __m512i codes = encode_e2m1_16_avx512(_mm512_div_ps(x, sv));
+      _mm512_storeu_ps(v + d, _mm512_mul_ps(_mm512_permutexvar_ps(codes, kLutV), sv));
+    }
+  } else {
+    // Per-32 UE8M0 scale
+    for (int64_t d = 0; d < D; d += 32) {
+      __m512 x0 = _mm512_loadu_ps(v + d);
+      __m512 x1 = _mm512_loadu_ps(v + d + 16);
+      const float amax = std::max(
+          kAmaxFloor,
+          _mm512_reduce_max_ps(_mm512_max_ps(_mm512_andnot_ps(sign_mask, x0), _mm512_andnot_ps(sign_mask, x1))));
+      const float raw = amax * (1.0f / 6.0f);
+      uint32_t bits;
+      std::memcpy(&bits, &raw, sizeof(bits));
+      int32_t expo = static_cast<int32_t>((bits >> 23) & 0xFFu) + static_cast<int32_t>((bits & 0x7FFFFFu) != 0);
+      expo = std::clamp<int32_t>(expo, 1, 254);
+      const float s = ue8m0_to_float(static_cast<uint8_t>(expo));
+      const float inv_s = inv_ue8m0_to_float(static_cast<uint8_t>(expo));
+      const __m512 sv = _mm512_set1_ps(s);
+      const __m512 isv = _mm512_set1_ps(inv_s);
+      __m512i c0 = encode_e2m1_16_avx512(_mm512_mul_ps(x0, isv));
+      __m512i c1 = encode_e2m1_16_avx512(_mm512_mul_ps(x1, isv));
+      _mm512_storeu_ps(v + d, _mm512_mul_ps(_mm512_permutexvar_ps(c0, kLutV), sv));
+      _mm512_storeu_ps(v + d + 16, _mm512_mul_ps(_mm512_permutexvar_ps(c1, kLutV), sv));
+    }
+  }
+#else
+  const int64_t blk = compressed_kv ? 16 : 32;
+  for (int64_t d = 0; d < D; d += blk) {
+    float amax = 0.0f;
+    for (int64_t i = 0; i < blk; ++i) amax = std::max(amax, std::abs(v[d + i]));
+    float s;
+    if (compressed_kv) {
+      const at::Float8_e4m3fn s_fp8(std::clamp(amax * (1.0f / 6.0f), kMinE4M3Scale, 448.0f));
+      s = e4m3_lut[s_fp8.x];
+    } else {
+      const float raw = std::max(amax, kAmaxFloor) * (1.0f / 6.0f);
+      uint32_t bits;
+      std::memcpy(&bits, &raw, sizeof(bits));
+      int32_t expo = std::clamp<int32_t>(
+          static_cast<int32_t>((bits >> 23) & 0xFFu) + static_cast<int32_t>((bits & 0x7FFFFFu) != 0), 1, 254);
+      s = ue8m0_to_float(static_cast<uint8_t>(expo));
+    }
+    for (int64_t i = 0; i < blk; ++i) {
+      v[d + i] = kE2M1Lut[encode_e2m1_nibble(v[d + i] / s)] * s;
+    }
+  }
+#endif
+}
+
+template <typename scalar_t>
+void rope_fake_quant_fp4_impl(
+    scalar_t* __restrict__ out_ptr,
+    const scalar_t* __restrict__ in_ptr,
+    const float* __restrict__ freqs_ptr,
+    const int64_t* __restrict__ pos_ptr,
+    int64_t T,
+    int64_t rows_per_tok,
+    int64_t D,
+    int64_t rope_dim,
+    int64_t max_pos,
+    bool compressed_kv) {
+  const int64_t total_rows = T * rows_per_tok;
+  at::parallel_for(0, total_rows, 0, [&](int64_t begin, int64_t end) {
+    std::vector<float> buf(static_cast<size_t>(D));
+    for (int64_t r = begin; r < end; ++r) {
+      const int64_t t = r / rows_per_tok;
+      const int64_t f_idx = (pos_ptr != nullptr) ? std::clamp<int64_t>(pos_ptr[t], 0, max_pos - 1) : t;
+      load_row_to_f32(buf.data(), in_ptr + r * D, D);
+      rope_interleaved_f32_inplace(buf.data() + (D - rope_dim), freqs_ptr + f_idx * rope_dim, rope_dim);
+      // Match rope_tail's dtype rounding boundary before FP4 quantization
+      if constexpr (is_reduced_floating_point_v<scalar_t>) {
+        for (int64_t d = D - rope_dim; d < D; ++d) {
+          buf[d] = static_cast<float>(static_cast<scalar_t>(buf[d]));
+        }
+      }
+      fake_quant_fp4_row_f32(buf.data(), D, compressed_kv);
+      scalar_t* dst = out_ptr + r * D;
+      int64_t d = 0;
+      if constexpr (is_reduced_floating_point_v<scalar_t>) {
+        using fVec = at::vec::Vectorized<float>;
+        constexpr int64_t kBVec = 2 * fVec::size();
+        for (; d + kBVec <= D; d += kBVec) {
+          store_float_vec2(dst + d, fVec::loadu(buf.data() + d), fVec::loadu(buf.data() + d + fVec::size()));
+        }
+      }
+      for (; d < D; ++d) {
+        dst[d] = static_cast<scalar_t>(buf[d]);
+      }
+    }
+  });
+}
+
+}  // anonymous namespace
+
+at::Tensor rope_fake_quant_fp4_cpu(
+    const at::Tensor& input,
+    const at::Tensor& freqs_cis,
+    int64_t rope_dim,
+    bool compressed_kv,
+    const std::optional<at::Tensor>& positions) {
+  TORCH_CHECK(input.dim() >= 2, "input must be at least 2D");
+  const int64_t T = input.size(0);
+  const int64_t D = input.size(-1);
+  const int64_t blk = compressed_kv ? 16 : 32;
+  TORCH_CHECK(D % blk == 0, "last dim must be divisible by ", blk);
+  TORCH_CHECK(rope_dim % 2 == 0 && rope_dim <= D, "invalid rope_dim: ", rope_dim);
+
+  at::Tensor in_c = input.contiguous();
+  at::Tensor out = at::empty_like(in_c);
+  if (in_c.numel() == 0) {
+    return out;
+  }
+
+  at::Tensor freqs_real = freqs_cis.is_complex() ? at::view_as_real(freqs_cis).flatten(-2).to(at::kFloat).contiguous()
+                                                 : freqs_cis.to(at::kFloat).contiguous();
+  CHECK_DIM(2, freqs_real);
+  CHECK_EQ(freqs_real.size(1), rope_dim);
+  const int64_t max_pos = freqs_real.size(0);
+
+  at::Tensor pos_i64;
+  const int64_t* pos_ptr = nullptr;
+  if (positions.has_value()) {
+    pos_i64 = positions->to(at::kLong).contiguous();
+    CHECK_EQ(pos_i64.numel(), T);
+    pos_ptr = pos_i64.const_data_ptr<int64_t>();
+  } else {
+    CHECK_EQ(max_pos, T);
+  }
+
+  const int64_t rows_per_tok = in_c.numel() / (T * D);
+  AT_DISPATCH_FLOATING_TYPES_AND2(
+      at::ScalarType::BFloat16, at::ScalarType::Half, in_c.scalar_type(), "rope_fake_quant_fp4_cpu", [&] {
+        rope_fake_quant_fp4_impl<scalar_t>(
+            out.data_ptr<scalar_t>(),
+            in_c.const_data_ptr<scalar_t>(),
+            freqs_real.const_data_ptr<float>(),
+            pos_ptr,
+            T,
+            rows_per_tok,
+            D,
+            rope_dim,
+            max_pos,
+            compressed_kv);
+      });
+  return out;
+}

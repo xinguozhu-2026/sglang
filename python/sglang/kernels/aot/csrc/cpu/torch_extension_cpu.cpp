@@ -328,6 +328,12 @@ at::Tensor sparse_attention_cpu(
     int64_t swa_layout,
     int64_t extra_page_size,
     int64_t extra_layout);
+at::Tensor fp4_indexer_logits_cpu(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& index_k_cache,
+    const at::Tensor& slots,
+    int64_t page_size);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -708,6 +714,12 @@ void rmsnorm_rope_store_kv_cpu(
     int64_t page_size,
     int64_t layout,
     const std::optional<at::Tensor>& q);
+at::Tensor rope_fake_quant_fp4_cpu(
+    const at::Tensor& input,
+    const at::Tensor& freqs_cis,
+    int64_t rope_dim,
+    bool compressed_kv,
+    const std::optional<at::Tensor>& positions);
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
@@ -926,6 +938,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling, "
       "int swa_page_size=0, int swa_layout=0, int extra_page_size=0, int extra_layout=0) -> Tensor");
   m.impl("sparse_attention_cpu", torch::kCPU, &sparse_attention_cpu);
+  m.def(
+      "fp4_indexer_logits_cpu(Tensor q, Tensor weights, Tensor index_k_cache, "
+      "Tensor slots, int page_size) -> Tensor");
+  m.impl("fp4_indexer_logits_cpu", torch::kCPU, &fp4_indexer_logits_cpu);
 
   // flash attn
   m.def(
@@ -1189,6 +1205,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "rmsnorm_rope_store_kv_cpu(Tensor kv, Tensor kv_weight, float eps, Tensor freqs_cis, Tensor positions, "
       "Tensor out_loc, Tensor(a!) cache, int page_size, int layout, Tensor(b!)? q=None) -> ()");
   m.impl("rmsnorm_rope_store_kv_cpu", torch::kCPU, &rmsnorm_rope_store_kv_cpu);
+  m.def(
+      "rope_fake_quant_fp4_cpu(Tensor input, Tensor freqs_cis, int rope_dim, "
+      "bool compressed_kv=False, Tensor? positions=None) -> Tensor");
+  m.impl("rope_fake_quant_fp4_cpu", torch::kCPU, &rope_fake_quant_fp4_cpu);
 }
 
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {
