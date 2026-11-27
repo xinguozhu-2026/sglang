@@ -20,8 +20,9 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
-from sglang.srt.utils.device import is_gfx1250_supported, is_npu
+from sglang.srt.utils.device import is_gfx1250_supported, is_npu, is_cpu
 
+_is_cpu = is_cpu()
 _is_hip = is_hip()
 if _is_hip:
     from sglang.kernels.ops.layernorm.mhc_boundary_hip import (
@@ -2773,7 +2774,7 @@ def mhc_combine(
     x_flat: torch.Tensor, pre: torch.Tensor, hc: int, out_dtype: torch.dtype
 ) -> torch.Tensor:
     """Fused y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h]."""
-    if x_flat.device.type == "cpu":
+    if _is_cpu:
         return torch.ops.sgl_kernel.dsv4_hc_combine_cpu(
             x_flat.contiguous(), pre.contiguous(), hc
         ).to(out_dtype)
