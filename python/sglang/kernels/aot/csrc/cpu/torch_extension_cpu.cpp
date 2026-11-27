@@ -323,7 +323,11 @@ at::Tensor sparse_attention_cpu(
     const at::Tensor& swa_slots,
     const at::Tensor& extra_slots,
     const at::Tensor& attn_sink,
-    double scaling);
+    double scaling,
+    int64_t swa_page_size,
+    int64_t swa_layout,
+    int64_t extra_page_size,
+    int64_t extra_layout);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -686,6 +690,24 @@ void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
 void store_fp4_index_k_cpu(const at::Tensor& input, at::Tensor& cache, const at::Tensor& loc, int64_t page_size);
 at::Tensor gather_dequant_fp4_index_k_cpu(const at::Tensor& cache, const at::Tensor& slots, int64_t page_size);
+void store_paged_kv_cpu(
+    const at::Tensor& input,
+    at::Tensor& cache,
+    const at::Tensor& indices,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& freqs_cis);
+void rmsnorm_rope_store_kv_cpu(
+    const at::Tensor& kv,
+    const at::Tensor& kv_weight,
+    double eps,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const at::Tensor& out_loc,
+    at::Tensor& cache,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& q);
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
@@ -901,7 +923,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("extend_attention_cpu", torch::kCPU, &extend_attention_cpu);
   m.def(
       "sparse_attention_cpu(Tensor q, Tensor swa_cache, Tensor extra_cache, "
-      "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling) -> Tensor");
+      "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling, "
+      "int swa_page_size=0, int swa_layout=0, int extra_page_size=0, int extra_layout=0) -> Tensor");
   m.impl("sparse_attention_cpu", torch::kCPU, &sparse_attention_cpu);
 
   // flash attn
@@ -1158,6 +1181,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("store_fp4_index_k_cpu", torch::kCPU, &store_fp4_index_k_cpu);
   m.def("gather_dequant_fp4_index_k_cpu(Tensor cache, Tensor slots, int page_size) -> Tensor");
   m.impl("gather_dequant_fp4_index_k_cpu", torch::kCPU, &gather_dequant_fp4_index_k_cpu);
+  m.def(
+      "store_paged_kv_cpu(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, int layout, "
+      "Tensor? freqs_cis=None) -> ()");
+  m.impl("store_paged_kv_cpu", torch::kCPU, &store_paged_kv_cpu);
+  m.def(
+      "rmsnorm_rope_store_kv_cpu(Tensor kv, Tensor kv_weight, float eps, Tensor freqs_cis, Tensor positions, "
+      "Tensor out_loc, Tensor(a!) cache, int page_size, int layout, Tensor(b!)? q=None) -> ()");
+  m.impl("rmsnorm_rope_store_kv_cpu", torch::kCPU, &rmsnorm_rope_store_kv_cpu);
 }
 
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {

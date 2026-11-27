@@ -714,13 +714,20 @@ class IntelAMXAttnBackend(AttentionBackend):
         meta = self._dsv4_meta
         assert meta is not None, "init_forward_metadata must run before attention"
         pool = self.token_to_kv_pool
-        swa_cache = pool.get_swa_key_buffer_radix(layer.layer_id)
-        extra_cache = (
-            pool.get_extra_key_buffer(layer.layer_id) if compress_ratio else swa_cache
-        )
-        extra_slots = (
-            meta["selected"][compress_ratio] if compress_ratio else meta["empty_extra"]
-        )
+        swa_cache = pool.get_swa_raw_buffer(layer.layer_id).view(torch.uint8)
+        swa_page_size = pool.swa_kv_pool.page_size
+        swa_layout_id = pool.swa_kv_pool.kv_layout.layout_id
+        if compress_ratio:
+            _, compress_layer_id, compress_kv_pool = pool.layer_mapping[layer.layer_id]
+            extra_cache = compress_kv_pool.kv_buffer[compress_layer_id].view(torch.uint8)
+            extra_page_size = compress_kv_pool.page_size
+            extra_layout_id = compress_kv_pool.kv_layout.layout_id
+            extra_slots = meta["selected"][compress_ratio]
+        else:
+            extra_cache = swa_cache
+            extra_page_size = swa_page_size
+            extra_layout_id = swa_layout_id
+            extra_slots = meta["empty_extra"]
         return self.dsv4_sparse_attn_fwd(
             q.contiguous(),
             swa_cache,
@@ -729,6 +736,10 @@ class IntelAMXAttnBackend(AttentionBackend):
             extra_slots,
             attn_sink.float().contiguous(),
             float(layer.scaling),
+            swa_page_size,
+            swa_layout_id,
+            extra_page_size,
+            extra_layout_id,
         )
 
     def forward(

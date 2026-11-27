@@ -227,6 +227,10 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
+    if is_cpu():
+        # CPU uses CUDA-aligned V4.1 layouts: interleaved MXFP8 (528 B/tok) for window KV
+        # and interleaved FP4 (288 B/tok, E2M1 + per-16 E4M3 scales) for ratio-1/2 compressed KV.
+        return (KVLayout.V41 if mode == "v41" else KVLayout.V41_NEW), option
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
         supported = (
@@ -456,62 +460,6 @@ class DeepSeekV4UniformFP8KVPool(DeepSeekV4SingleKVPool):
         self.kv_buffer[layer_id].view(torch.uint8).view(-1, self.kv_cache_total_dim)[
             loc.long()
         ] = cache_k.to(torch.float8_e4m3fn).view(torch.uint8)
-
-
-class DeepSeekV4BF16KVPool(DeepSeekV4SingleKVPool):
-    """Contiguous BF16 latent rows (448 NoPE + 64 RoPE = 1024 B/token) for CPU AMX."""
-
-    def get_bytes_per_token(self) -> int:
-        return (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
-
-    def paged_buffer_info(self) -> DSV4PagedBufferInfo:
-        return DSV4PagedBufferInfo.from_buffers(
-            self.kv_buffer, page_slots=self.page_size, layout="bf16"
-        )
-
-    def create_buffer(self, *, num_pages: int):
-        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        bytes_per_token = self.get_bytes_per_token()
-        self.kv_cache_total_dim = bytes_per_token
-        self.bytes_per_page_padded = self.page_size * bytes_per_token
-        return torch.zeros(
-            num_pages,
-            self.page_size * head_dim,
-            dtype=torch.bfloat16,
-            device=self.device,
-        )
-
-    def get_key_buffer(self, layer_id: int):
-        head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
-        return self.kv_buffer[layer_id - self.start_layer].view(-1, head_dim)
-
-    def set_key_buffer(
-        self,
-        layer_id: int,
-        loc: torch.Tensor,
-        cache_nope_fp8_rope_bf16_pack: NopeFp8RopeBf16Pack,
-    ):
-        raise NotImplementedError(
-            "The packed NopeFp8RopeBf16Pack store does not apply to "
-            "DeepSeekV4BF16KVPool; use set_key_buffer_fused."
-        )
-
-    def set_key_buffer_fused(
-        self,
-        layer_id: int,
-        loc: torch.Tensor,
-        cache_k: torch.Tensor,
-        freqs_cis: Optional[torch.Tensor] = None,
-    ) -> None:
-        if freqs_cis is not None:
-            from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
-
-            cache_k = rope_tail(cache_k, freqs_cis, self.qk_rope_head_dim)
-        valid = loc > 0
-        if valid.any():
-            self.get_key_buffer(layer_id)[loc[valid].long()] = cache_k[valid].to(
-                torch.bfloat16
-            )
 
 
 class HiSparseC4DevicePool(HiSparseDevicePoolMappingMixin, DeepSeekV4SingleKVPool):
@@ -1175,7 +1123,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.uniform_fp8 = (
             not self._unified_kv
         ) and get_exec().kernel.dsv4_attn_backend == "trtllm"
-        self.cpu_bf16 = is_cpu() and not self._unified_kv and not self.uniform_fp8
         if self.uniform_fp8:
             assert self.kv_layout is KVLayout.V4, (
                 "--dsv4-attn-backend trtllm keeps its own uniform 512-byte pages; "
@@ -1364,8 +1311,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     f"kv_cache_dtype=fp8_e4m3, got {dtype}"
                 )
                 kv_pool_cls = DeepSeekV4UniformFP8KVPool
-            elif self.cpu_bf16:
-                kv_pool_cls = DeepSeekV4BF16KVPool
             self.swa_kv_pool = self._make_kv_pool(
                 size=swa_size,
                 page_size=swa_kv_page_size,
@@ -1953,8 +1898,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         """The main and compressed KV layouts, which PD peers must share."""
         if self.uniform_fp8:
             return KVLayout.UNIFORM_FP8.value
-        if self.cpu_bf16:
-            return "bf16"
         compressed = [
             f"c{ratio}:{self.compressed_kv_layout(ratio).value}"
             for ratio in sorted(set(self.compression_ratios) - {0})
@@ -2296,7 +2239,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_swa_key_bytes_per_token(self) -> int:
         """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
         kernel detects the SWA cache's format from."""
-        if self.uniform_fp8 or self.cpu_bf16:
+        if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
         return self.kv_layout.bytes_per_token
@@ -2452,10 +2395,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
-        if self.cpu_bf16:
-            return self.swa_kv_pool.set_key_buffer_fused(
-                self._swa_local_layer_id(layer_id), swa_loc, cache_k
-            )
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2477,18 +2416,6 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
-        if self.cpu_bf16:
-            from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
-
-            if q is not None:
-                fused_rope_inplace(
-                    q[..., -self.qk_rope_head_dim :], None, freqs_cis, positions
-                )
-            kv_fp32 = kv.float().contiguous()
-            torch.ops.sgl_kernel.rmsnorm_rope_cpu(
-                kv_fp32, kv_weight, freqs_cis, positions, float(eps), False
-            )
-            return self.set_swa_key_buffer_radix_fused(layer_id, swa_loc, kv_fp32)
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(
@@ -2550,7 +2477,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         ``freqs_cis`` if it is not rotated yet: the kernel rounds to e2m1 once."""
         _, compress_layer_id, compress_kv_pool = self.layer_mapping[layer_id]
         assert compress_kv_pool is not None
-        if freqs_cis is not None and not self.cpu_bf16:
+        if freqs_cis is not None:
             assert compress_kv_pool.kv_layout.is_fp4, (
                 "in-kernel RoPE is for the fp4 cache; fp8 caches take the finished value"
             )

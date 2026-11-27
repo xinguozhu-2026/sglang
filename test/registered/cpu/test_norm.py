@@ -742,6 +742,111 @@ class TestDeepseekV4MHC:
         )
         torch.testing.assert_close(restored, raw_k[:2], atol=0, rtol=0)
 
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_v41_paged_kv_quant_parity_and_amx_sparse_attention(self, interleaved):
+        """Verify bit-exact CUDA parity for V41 MXFP8 / V41_FP4 KV stores and AMX Split-KV attention."""
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
+            dequantize_k_cache_v41,
+            dequantize_k_cache_v41_fp4,
+            interleave_pages,
+            quantize_k_cache_v41,
+            quantize_k_cache_v41_fp4,
+        )
+
+        gen = torch.Generator().manual_seed(123)
+        num_pages, page_size, d = 3, 64, 512
+        n_tok = num_pages * page_size
+        raw = (torch.randn(n_tok, d, generator=gen) * 2.5).bfloat16()
+        locs = torch.arange(n_tok, dtype=torch.int64)
+
+        # 1. MXFP8 (V41 / V41_NEW) bit-exact check vs CUDA oracle
+        swa_layout = KVLayout.V41_NEW if interleaved else KVLayout.V41
+        swa_cache = torch.zeros((num_pages, swa_layout.page_bytes(page_size)), dtype=torch.uint8)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            raw, swa_cache, locs, page_size, swa_layout.layout_id, None
+        )
+        ref_swa = quantize_k_cache_v41(raw.view(num_pages, page_size, d), swa_layout.page_bytes(page_size))
+        if interleaved:
+            ref_swa = interleave_pages(ref_swa, page_size, 512, 16)
+        torch.testing.assert_close(swa_cache, ref_swa, atol=0, rtol=0)
+
+        # 2. FP4 (V41_FP4 / V41_FP4_NEW) bit-exact check vs CUDA oracle
+        fp4_layout = KVLayout.V41_FP4_NEW if interleaved else KVLayout.V41_FP4
+        fp4_cache = torch.zeros((num_pages, fp4_layout.page_bytes(page_size)), dtype=torch.uint8)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            raw, fp4_cache, locs, page_size, fp4_layout.layout_id, None
+        )
+        ref_fp4 = quantize_k_cache_v41_fp4(raw.view(num_pages, page_size, d), fp4_layout.page_bytes(page_size))
+        if interleaved:
+            ref_fp4 = interleave_pages(ref_fp4, page_size, 256, 32)
+        torch.testing.assert_close(fp4_cache, ref_fp4, atol=0, rtol=0)
+
+        # 3. Fused rmsnorm + rope + store (with query rope)
+        kv_in = torch.randn(5, d, generator=gen, dtype=torch.bfloat16)
+        kv_w = torch.randn(d, generator=gen, dtype=torch.bfloat16)
+        freqs = torch.polar(torch.ones(16, 32), torch.randn(16, 32, generator=gen))
+        positions = torch.tensor([0, 3, 5, 11, 15], dtype=torch.int64)
+        out_loc = torch.tensor([1, 2, -1, 65, 130], dtype=torch.int64)
+        q_in = torch.randn(5, 12, d, generator=gen, dtype=torch.bfloat16)
+        q_ref = q_in.clone()
+        fused_cache = torch.zeros_like(swa_cache)
+        torch.ops.sgl_kernel.rmsnorm_rope_store_kv_cpu(
+            kv_in, kv_w, 1e-6, torch.view_as_real(freqs).flatten(-2).contiguous(),
+            positions, out_loc, fused_cache, page_size, swa_layout.layout_id, q_in,
+        )
+        torch.ops.sgl_kernel.apply_rotary_emb_cpu(
+            q_ref[..., -64:], None, torch.view_as_real(freqs).flatten(-2).contiguous(), positions, False
+        )
+        torch.testing.assert_close(q_in, q_ref, atol=1e-2, rtol=1e-2)
+        kv_ref = kv_in.float().clone()
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(kv_ref, kv_w, freqs, positions, 1e-6, False)
+        ref_fused = torch.zeros_like(swa_cache)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            kv_ref, ref_fused, out_loc, page_size, swa_layout.layout_id, None
+        )
+        torch.testing.assert_close(fused_cache, ref_fused, atol=0, rtol=0)
+
+        # 4. Quantized AMX + Split-KV sparse attention (T=1 decode & T=5 prefill, H=12, W=96, K_sp=160)
+        swa_deq = dequantize_k_cache_v41(
+            quantize_k_cache_v41(raw.view(num_pages, page_size, d)), page_size
+        ).view(-1, d).float()
+        fp4_deq = dequantize_k_cache_v41_fp4(
+            quantize_k_cache_v41_fp4(raw.view(num_pages, page_size, d)), page_size
+        ).view(-1, d).float()
+
+        for t in (1, 5):
+            h = 12
+            q_t = torch.randn(t, h, d, generator=gen, dtype=torch.bfloat16) * 0.5
+            swa_s = torch.randint(0, n_tok, (t, 96), generator=gen, dtype=torch.long)
+            swa_s[:, -5:] = -1
+            ext_s = torch.randint(0, n_tok, (t, 160), generator=gen, dtype=torch.long)
+            ext_s[:, -7:] = -1
+            sink = torch.randn(h, generator=gen, dtype=torch.float32)
+            scale = d**-0.5
+            actual = torch.ops.sgl_kernel.sparse_attention_cpu(
+                q_t,
+                swa_cache,
+                fp4_cache,
+                swa_s,
+                ext_s,
+                sink,
+                scale,
+                page_size,
+                swa_layout.layout_id,
+                page_size,
+                fp4_layout.layout_id,
+            )
+            expected = torch.zeros_like(q_t, dtype=torch.float32)
+            for row in range(t):
+                sv = swa_s[row][swa_s[row] >= 0]
+                ev = ext_s[row][ext_s[row] >= 0]
+                kv_cat = torch.cat((swa_deq[sv], fp4_deq[ev]), dim=0)
+                logits = (q_t[row].float() @ kv_cat.t()) * scale
+                probs = torch.cat((logits, sink[:, None]), dim=-1).softmax(dim=-1)[:, :-1]
+                expected[row] = probs @ kv_cat
+            torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
