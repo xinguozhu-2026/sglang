@@ -760,19 +760,6 @@ class Fp8LinearMethod(LinearMethodBase):
         )
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
-        if _is_cpu and self.weight_block_size == [32, 32]:
-            weight = layer.weight.data
-            scale = layer.weight_scale_inv.float()
-            n, k = weight.shape
-            expanded_scale = scale.repeat_interleave(32, dim=0).repeat_interleave(
-                32, dim=1
-            )[:n, :k]
-            dequantized = weight.float() * expanded_scale
-            layer.weight = Parameter(
-                dequantized.to(torch.bfloat16), requires_grad=False
-            )
-            del layer.weight_scale_inv
-            return
         if self.use_npu_block_fp8:
             # G-B consumes checkpoint-layout E4M3 weights and FP32 scales.
             return
@@ -864,7 +851,7 @@ class Fp8LinearMethod(LinearMethodBase):
             )
             _amx_process_weight_after_loading(layer, ["weight"])
             layer.weight_scale_inv = torch.nn.Parameter(
-                layer.weight_scale_inv.data, requires_grad=False
+                layer.weight_scale_inv.data.float().contiguous(), requires_grad=False
             )
             return
         else:
@@ -1408,8 +1395,6 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if _is_cpu and self.block_quant and self.weight_block_size == [32, 32]:
-            return torch.nn.functional.linear(x, layer.weight, bias)
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

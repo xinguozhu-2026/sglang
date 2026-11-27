@@ -140,8 +140,9 @@ def make_mxfp4_weights(e, out_dim, in_dim, dtype, with_bias=False):
 
 
 class TestFusedExperts:
-    def test_dsv41_fp8_dense_uses_two_dimensional_block_scales(self):
-        """Adjacent output and input blocks must not share a scale."""
+    @pytest.mark.parametrize("m", [1, 3, 17, 64])
+    def test_dsv41_fp8_dense_uses_two_dimensional_block_scales(self, m):
+        """Adjacent output and input blocks must not share a scale (AMX FP8 [32, 32])."""
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
         layer = torch.nn.Module()
@@ -156,15 +157,27 @@ class TestFusedExperts:
         method = Fp8LinearMethod.__new__(Fp8LinearMethod)
         method.weight_block_size = [32, 32]
         method.block_quant = True
+        method.use_npu_block_fp8 = False
+        method.use_marlin = False
+        method.use_mxfp8 = False
+        method.block_fp8_as_mxfp8 = False
+        method.convert_mxfp8_to_block = False
+        method.w8a8_block_fp8_linear = None
         method.process_weights_after_loading_block_quant(layer)
+        assert layer.weight.dtype == torch.float8_e4m3fn
+        assert layer.use_intel_amx_backend
         scales = torch.tensor([[0.5, 1.0], [2.0, 4.0]])
-        expected = (
+        expected_w = (
             weight * scales.repeat_interleave(32, 0).repeat_interleave(32, 1)
         ).bfloat16()
-        torch.testing.assert_close(layer.weight, expected, atol=0, rtol=0)
-        x = torch.randn(3, 64, dtype=dtype)
+        x = torch.randn(m, 64, dtype=dtype)
+        # Reference uses exact BF16 dequant; AMX fp8_scaled_mm_cpu uses fast CVT_FP8_TO_BF16_EXT
+        # (1/128 bias on zero elements, matching test_gemm.py).
         torch.testing.assert_close(
-            method.apply(layer, x), torch.nn.functional.linear(x, expected)
+            method.apply(layer, x),
+            torch.nn.functional.linear(x, expected_w),
+            atol=1.5e-1,
+            rtol=2e-2,
         )
 
     @pytest.mark.parametrize("renormalize", [False, True])

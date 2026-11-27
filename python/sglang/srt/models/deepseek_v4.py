@@ -532,16 +532,11 @@ def _apply_wo_a_bf16_matmul(
     # on the exact validated TP4 shapes and write token-major output directly.
     global _wo_a_aiter_batched_gemm_disabled
     if cpu_packed:
-        groups = o.transpose(0, 1).contiguous()
-        return torch.stack(
-            [
-                torch.ops.sgl_kernel.weight_packed_linear(
-                    activation, weight, None, True
-                )
-                for activation, weight in zip(groups, wo_a)
-            ],
-            dim=1,
+        out = o.new_empty(o.shape[0], wo_a.shape[0], wo_a.shape[1])
+        torch.ops.sgl_kernel.bmm_cpu(
+            out.transpose(0, 1), o.transpose(0, 1), wo_a, True, None
         )
+        return out
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
     hip_fast_path = fast_path and _is_hip and _is_gfx95_supported
