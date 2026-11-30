@@ -132,21 +132,6 @@ def _linear_bf16_fp32_hpc(
     )
 
 
-_CPU_FP32_WEIGHT_T_CACHE_ATTR = "_sglang_cpu_fp32_weight_t_cache"
-
-
-def _linear_bf16_fp32_cpu(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    cache_key = (y.data_ptr(), tuple(y.shape), tuple(y.stride()), y.dtype)
-    cache = getattr(y, _CPU_FP32_WEIGHT_T_CACHE_ATTR, None)
-    if cache is not None and cache[0] == cache_key:
-        y_t = cache[1]
-    else:
-        with torch.no_grad():
-            y_t = y.float().t().contiguous()
-        setattr(y, _CPU_FP32_WEIGHT_T_CACHE_ATTR, (cache_key, y_t))
-    return torch.mm(x.float(), y_t)
-
-
 def linear_bf16_fp32(
     x: torch.Tensor,
     y: torch.Tensor,
@@ -154,7 +139,7 @@ def linear_bf16_fp32(
     hpc_kernel_min_m: Optional[int] = None,
 ) -> torch.Tensor:
     if x.device.type == "cpu":
-        return _linear_bf16_fp32_cpu(x, y)
+        return _linear_bf16_fp32_cublas(x, y)
     if hpc_kernel_min_m is not None:
         output = _linear_bf16_fp32_hpc(x, y, min_m=hpc_kernel_min_m)
         if output is not None:
