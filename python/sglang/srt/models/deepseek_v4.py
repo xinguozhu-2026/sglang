@@ -229,6 +229,7 @@ from sglang.srt.utils import (
     is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
+    cpu_has_amx_support,
     use_intel_amx_backend,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -305,8 +306,10 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
         return False
     block = quant_config.weight_block_size
-    return block == [128, 128] or (
-        block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
+    return (
+        block == [128, 128]
+        or (block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled())
+        or (block == [32, 32] and _is_cpu and cpu_has_amx_support())
     )
 
 
@@ -1189,7 +1192,8 @@ class MqaAttentionBase(nn.Module):
             # that is aiter's B-preshuffle, which silently permutes the weight
             # in place (same shape, dtype and strides) and makes this GEMM
             # return noise.
-            self.wo_a.keep_plain_weight_layout = True
+            if not _is_cpu:
+                self.wo_a.keep_plain_weight_layout = True
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,
@@ -1248,7 +1252,7 @@ class MqaAttentionBase(nn.Module):
         )
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if self.attn_tp_size == 1:
+        if self.attn_tp_size == 1 or _is_cpu:
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
@@ -3137,6 +3141,18 @@ class MQALayer(MqaAttentionBase):
                     perm_x1=(1, 0, 2),
                     perm_x2=(0, 1, 2),
                     perm_y=(1, 0, 2),
+                )
+            elif self.wo_a_fp8 and _is_cpu:
+                T, G, D = o.shape
+                R = self.o_lora_rank
+                block_n, block_k = self.wo_a.quant_method.weight_block_size
+                o = torch.ops.sgl_kernel.fp8_scaled_bmm_cpu(
+                    o.contiguous(),
+                    self.wo_a.weight.view(G, R, D),
+                    self.wo_a.weight_scale_inv.view(G, R // block_n, D // block_k),
+                    [block_n, block_k],
+                    o.dtype,
+                    True,
                 )
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
