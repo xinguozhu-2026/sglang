@@ -266,7 +266,7 @@ void store_fp4_index_k_impl(
   at::parallel_for(0, N, 0, [&](int64_t begin, int64_t end) {
     for (int64_t i = begin; i < end; ++i) {
       const int64_t slot = loc_ptr[i];
-      if (slot <= 0) {
+      if (slot < 0) {
         continue;
       }
       const int64_t page = slot / page_size;

@@ -599,7 +599,15 @@ class IntelAMXAttnBackend(AttentionBackend):
             pool.set_index_k_fp4(
                 layer.layer_id, slots, layer.indexer.index_keys(latent, freqs)
             )
-        pool.set_extra_key_buffer_fused(layer.layer_id, slots, latent, freqs_cis=freqs)
+        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
+            pool.set_extra_key_buffer_fused(
+                layer.layer_id, slots, latent, freqs_cis=freqs
+            )
+            return
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
+
+        latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
+        pool.set_extra_key_buffer_fused(layer.layer_id, slots, latent)
 
     def _dsv4_compressed_slots(self, req: int, length: int, ratio: int) -> torch.Tensor:
         return (

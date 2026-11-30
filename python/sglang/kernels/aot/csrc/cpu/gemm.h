@@ -268,6 +268,7 @@ void shared_expert_fp8_kernel_impl(
     int64_t block_size_K,
     const scalar_t* __restrict__ fused_experts_out,
     float routed_scaling_factor,
+    float swiglu_limit,
     int64_t M,
     int64_t N,
     int64_t K);

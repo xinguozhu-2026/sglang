@@ -275,6 +275,7 @@ void shared_expert_fp8_kernel_impl(
     int64_t block_size_K,
     const scalar_t* __restrict__ fused_experts_out,
     float routed_scaling_factor,
+    float swiglu_limit,
     int64_t M,
     int64_t N,
     int64_t K) {
@@ -329,7 +330,11 @@ void shared_expert_fp8_kernel_impl(
   // stage 1.5: intermediate_cache1 = silu(intermediate_cache0)
   at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
-      silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      if (swiglu_limit > 0.0f) {
+        silu_clamped_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N, swiglu_limit);
+      } else {
+        silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
+      }
     }
   });
 
@@ -404,6 +409,7 @@ void shared_expert_fp8_kernel_impl(
       int64_t block_size_K,                            \
       const TYPE* __restrict__ fused_experts_out,      \
       float routed_scaling_factor,                     \
+      float swiglu_limit,                              \
       int64_t M,                                       \
       int64_t N,                                       \
       int64_t K)
