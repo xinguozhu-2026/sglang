@@ -578,6 +578,9 @@ class MoEGate(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         forward_batch: ForwardBatch = None,
     ):
+        if self.weight.dtype == torch.float32:
+            return F.linear(hidden_states.float(), self.weight)
+
         if use_intel_amx_backend(self):
             return torch.ops.sgl_kernel.weight_packed_linear(
                 hidden_states,
@@ -585,9 +588,6 @@ class MoEGate(nn.Module):
                 None,  # bias
                 True,  # is_vnni
             )
-
-        if self.weight.dtype == torch.float32:
-            return F.linear(hidden_states.float(), self.weight)
 
         if get_exec().deterministic.enable_deterministic_inference:
             if _is_cuda or _is_hip:
