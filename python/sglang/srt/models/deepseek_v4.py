@@ -5311,6 +5311,8 @@ class DeepseekV4ForCausalLM(
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
+        if _is_cpu:
+            return
         if _FP8_WO_A_UE8M0:
             from deep_gemm import transform_sf_into_required_layout
 
