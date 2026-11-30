@@ -949,19 +949,34 @@ std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
   int32_t* id_out = out_ids.data_ptr<int32_t>();
   const int64_t row_stride = logits.stride(0);
 
+  using ScoreIdx = std::pair<float, int32_t>;
+  constexpr int64_t kMaxStackE = 512;
+  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+  at::Tensor ws_f, ws_p;
+  if (E > kMaxStackE) {
+    ws_f = at::empty({num_threads, 2 * E}, at::TensorOptions().dtype(at::kFloat));
+    ws_p = at::empty({num_threads, E * static_cast<int64_t>(sizeof(ScoreIdx))}, at::TensorOptions().dtype(at::kByte));
+  }
+
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::BFloat16, at::ScalarType::Half, logits.scalar_type(), "sqrtsoftplus_topk_cpu", [&] {
         const scalar_t* logits_ptr = logits.const_data_ptr<scalar_t>();
         at::parallel_for(0, M, 0, [&](int64_t begin, int64_t end) {
-          std::vector<float> weights_row(E);
-          std::vector<float> scores_row(E);
-          std::vector<std::pair<float, int32_t>> scored(E);
+          alignas(64) float weights_stack[kMaxStackE];
+          alignas(64) float scores_stack[kMaxStackE];
+          alignas(64) ScoreIdx scored_stack[kMaxStackE];
+          const int tid = at::get_thread_num();
+          float* weights_row = (E > kMaxStackE) ? (ws_f.data_ptr<float>() + tid * (2 * E)) : weights_stack;
+          float* scores_row = (E > kMaxStackE) ? (weights_row + E) : scores_stack;
+          ScoreIdx* scored = (E > kMaxStackE)
+                                 ? reinterpret_cast<ScoreIdx*>(ws_p.data_ptr<uint8_t>() + tid * E * static_cast<int64_t>(sizeof(ScoreIdx)))
+                                 : scored_stack;
           for (int64_t m = begin; m < end; ++m) {
-            sqrtsoftplus_row_impl(weights_row.data(), scores_row.data(), logits_ptr + m * row_stride, bias_ptr, E);
+            sqrtsoftplus_row_impl(weights_row, scores_row, logits_ptr + m * row_stride, bias_ptr, E);
             for (int64_t e = 0; e < E; ++e) {
               scored[e] = {scores_row[e], static_cast<int32_t>(e)};
             }
-            std::partial_sort(scored.begin(), scored.begin() + topk, scored.end(), [](const auto& a, const auto& b) {
+            std::partial_sort(scored, scored + topk, scored + E, [](const auto& a, const auto& b) {
               return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
             });
             float w_sum = 0.0f;

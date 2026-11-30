@@ -224,10 +224,17 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
     float eps_f) {
   const float inv_D = 1.0f / static_cast<float>(D);
 
+  constexpr int64_t kMaxStackMixHc = 64;
   if (M <= 4) {
     // Decode / small batch: parallelize across (mix_hc + 1) tasks so each core streams one 80KB row of fn
     // while reading the small 40KB x_flat from L1/L2 cache.
-    std::vector<float> dots(static_cast<size_t>(M * mix_hc), 0.0f);
+    alignas(64) float dots_stack[4 * kMaxStackMixHc];
+    at::Tensor dots_buf;
+    float* dots = dots_stack;
+    if (mix_hc > kMaxStackMixHc) {
+      dots_buf = at::empty({M * mix_hc}, at::TensorOptions().dtype(at::kFloat));
+      dots = dots_buf.data_ptr<float>();
+    }
     float sum_sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
     at::parallel_for(0, mix_hc + 1, 1, [&](int64_t begin, int64_t end) {
@@ -312,7 +319,7 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
 
     for (int64_t m = 0; m < M; ++m) {
       const float rsqrt = 1.0f / std::sqrt(sum_sq[m] * inv_D + rms_eps_f);
-      float* m_row = dots.data() + m * mix_hc;
+      float* m_row = dots + m * mix_hc;
       for (int64_t r = 0; r < mix_hc; ++r) {
         m_row[r] *= rsqrt;
       }
@@ -335,8 +342,16 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
   // Prefill / larger batch (M > 4): parallelize over 4-row tiles with 4x4 AVX512 register blocking.
   constexpr int64_t kTileM = 4;
   const int64_t num_tiles = (M + kTileM - 1) / kTileM;
+  at::Tensor tile_mix_buf;
+  if (mix_hc > kMaxStackMixHc) {
+    const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+    tile_mix_buf = at::empty({num_threads, kTileM * mix_hc}, at::TensorOptions().dtype(at::kFloat));
+  }
   at::parallel_for(0, num_tiles, 1, [&](int64_t tb_begin, int64_t tb_end) {
-    std::vector<float> tile_mix(static_cast<size_t>(kTileM * mix_hc));
+    alignas(64) float tile_mix_stack[kTileM * kMaxStackMixHc];
+    float* tile_mix = (mix_hc > kMaxStackMixHc)
+                          ? (tile_mix_buf.data_ptr<float>() + at::get_thread_num() * (kTileM * mix_hc))
+                          : tile_mix_stack;
     for (int64_t tb = tb_begin; tb < tb_end; ++tb) {
       const int64_t m0 = tb * kTileM;
       const int64_t bm = std::min(kTileM, M - m0);
@@ -501,7 +516,7 @@ void hc_mix_stats_sinkhorn_bf16_avx512(
       for (int64_t i = 0; i < bm; ++i) {
         const int64_t m = m0 + i;
         const float rsqrt = 1.0f / std::sqrt(sum_sq[i] * inv_D + rms_eps_f);
-        float* m_row = tile_mix.data() + i * mix_hc;
+        float* m_row = tile_mix + i * mix_hc;
         for (int64_t r = 0; r < mix_hc; ++r) {
           m_row[r] *= rsqrt;
         }

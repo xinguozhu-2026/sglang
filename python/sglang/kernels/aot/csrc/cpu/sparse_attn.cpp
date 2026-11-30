@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <vector>
 
 #include "common.h"
 #include "kv_quant.h"
@@ -298,18 +297,18 @@ void sparse_attention_amx_bf16(
   const int64_t max_per_tok = W + K_sp;
   constexpr int64_t kStackSlots = 1024;
   SlotRef compact_stack[kStackSlots];
-  std::vector<SlotRef> compact_heap;
+  at::Tensor compact_buf;
   SlotRef* compact_ptr = compact_stack;
   if (T * max_per_tok > kStackSlots) {
-    compact_heap.resize(static_cast<size_t>(T * max_per_tok));
-    compact_ptr = compact_heap.data();
+    compact_buf = at::empty({T * max_per_tok * static_cast<int64_t>(sizeof(SlotRef))}, at::TensorOptions().dtype(at::kByte));
+    compact_ptr = reinterpret_cast<SlotRef*>(compact_buf.data_ptr<uint8_t>());
   }
   int64_t valid_stack[16];
-  std::vector<int64_t> valid_heap;
+  at::Tensor valid_buf;
   int64_t* valid_counts = valid_stack;
   if (T > 16) {
-    valid_heap.assign(static_cast<size_t>(T), 0);
-    valid_counts = valid_heap.data();
+    valid_buf = at::empty({T}, at::TensorOptions().dtype(at::kLong));
+    valid_counts = valid_buf.data_ptr<int64_t>();
   }
   int64_t max_valid = 0;
 
@@ -371,22 +370,24 @@ void sparse_attention_amx_bf16(
   }
 
   if (num_splits == 1) {
+    at::Tensor O_ws, KV_ws;
+    const int64_t kv_elems_per_thread = D * kBlockN * 2;
+    if (D > 512) {
+      O_ws = at::empty({num_threads, kHeadTile * D}, at::TensorOptions().dtype(at::kFloat));
+      KV_ws = at::empty({num_threads, kv_elems_per_thread}, at::TensorOptions().dtype(at::kBFloat16));
+    }
     at::parallel_for(0, base_tasks, 1, [&](int64_t begin, int64_t end) {
       alignas(64) float O_stack[kHeadTile * 512];
       alignas(64) at::BFloat16 K_stack[256 * kBlockN * 2];
       alignas(64) at::BFloat16 V_stack[(kBlockN / 2) * 512 * 2];
-      std::vector<float> O_heap;
-      std::vector<at::BFloat16> K_heap, V_heap;
       float* O_acc = O_stack;
       at::BFloat16* K_vnni = K_stack;
       at::BFloat16* V_vnni = V_stack;
       if (D > 512) {
-        O_heap.resize(static_cast<size_t>(kHeadTile * D));
-        K_heap.resize(static_cast<size_t>((D / 2) * kBlockN * 2));
-        V_heap.resize(static_cast<size_t>((kBlockN / 2) * D * 2));
-        O_acc = O_heap.data();
-        K_vnni = K_heap.data();
-        V_vnni = V_heap.data();
+        const int tid = at::get_thread_num();
+        O_acc = O_ws.data_ptr<float>() + tid * (kHeadTile * D);
+        K_vnni = KV_ws.data_ptr<at::BFloat16>() + tid * kv_elems_per_thread;
+        V_vnni = K_vnni + D * kBlockN;
       }
       alignas(64) float S_buf[kHeadTile * kBlockN];
       alignas(64) at::BFloat16 P_bf16[kHeadTile * kBlockN];
@@ -461,28 +462,29 @@ void sparse_attention_amx_bf16(
   constexpr int64_t kStackML = 2048;
   float split_m_stack[kStackML];
   float split_l_stack[kStackML];
-  std::vector<float> split_m_heap, split_l_heap;
+  at::Tensor split_ml_buf;
   float* split_m = split_m_stack;
   float* split_l = split_l_stack;
   if (ml_total > kStackML) {
-    split_m_heap.resize(static_cast<size_t>(ml_total));
-    split_l_heap.resize(static_cast<size_t>(ml_total));
-    split_m = split_m_heap.data();
-    split_l = split_l_heap.data();
+    split_ml_buf = at::empty({2, ml_total}, at::TensorOptions().dtype(at::kFloat));
+    split_m = split_ml_buf.data_ptr<float>();
+    split_l = split_m + ml_total;
   }
 
+  at::Tensor KV_ws;
+  const int64_t kv_elems_per_thread = D * kBlockN * 2;
+  if (D > 512) {
+    KV_ws = at::empty({num_threads, kv_elems_per_thread}, at::TensorOptions().dtype(at::kBFloat16));
+  }
   const int64_t total_tasks = base_tasks * num_splits;
   at::parallel_for(0, total_tasks, 1, [&](int64_t begin, int64_t end) {
     alignas(64) at::BFloat16 K_stack[256 * kBlockN * 2];
     alignas(64) at::BFloat16 V_stack[(kBlockN / 2) * 512 * 2];
-    std::vector<at::BFloat16> K_heap, V_heap;
     at::BFloat16* K_vnni = K_stack;
     at::BFloat16* V_vnni = V_stack;
     if (D > 512) {
-      K_heap.resize(static_cast<size_t>((D / 2) * kBlockN * 2));
-      V_heap.resize(static_cast<size_t>((kBlockN / 2) * D * 2));
-      K_vnni = K_heap.data();
-      V_vnni = V_heap.data();
+      K_vnni = KV_ws.data_ptr<at::BFloat16>() + at::get_thread_num() * kv_elems_per_thread;
+      V_vnni = K_vnni + D * kBlockN;
     }
     alignas(64) float S_buf[kHeadTile * kBlockN];
     alignas(64) at::BFloat16 P_bf16[kHeadTile * kBlockN];
@@ -550,14 +552,13 @@ void sparse_attention_amx_bf16(
   });
 
   // Merge splits across [T, H] with attn_sink
+  at::Tensor acc_ws;
+  if (D > 512) {
+    acc_ws = at::empty({num_threads, D}, at::TensorOptions().dtype(at::kFloat));
+  }
   at::parallel_for(0, T * H, 1, [&](int64_t begin, int64_t end) {
     alignas(64) float acc_stack[512];
-    std::vector<float> acc_heap;
-    float* acc = acc_stack;
-    if (D > 512) {
-      acc_heap.resize(static_cast<size_t>(D));
-      acc = acc_heap.data();
-    }
+    float* acc = (D > 512) ? (acc_ws.data_ptr<float>() + at::get_thread_num() * D) : acc_stack;
     for (int64_t idx = begin; idx < end; ++idx) {
       const int64_t t = idx / H;
       const int64_t h = idx % H;
@@ -755,14 +756,25 @@ at::Tensor sparse_attention_cpu(
     extra_f = extra_cache.to(at::kFloat).contiguous();
   }
 
+  at::Tensor scalar_ws;
+  if (D > 512) {
+    const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+    scalar_ws = at::empty({num_threads, 2 * D}, at::TensorOptions().dtype(at::kFloat));
+  }
   at::parallel_for(0, T * H, 1, [&](int64_t begin, int64_t end) {
-    std::vector<float> acc(static_cast<size_t>(D));
-    std::vector<float> kv_row(static_cast<size_t>(D));
+    alignas(64) float acc_stack[512];
+    alignas(64) float kv_stack[512];
+    float* acc = acc_stack;
+    float* kv_row = kv_stack;
+    if (D > 512) {
+      acc = scalar_ws.data_ptr<float>() + at::get_thread_num() * (2 * D);
+      kv_row = acc + D;
+    }
     for (int64_t idx = begin; idx < end; ++idx) {
       const int64_t t = idx / H;
       const int64_t h = idx % H;
       const float* q_row = q_ptr + idx * D;
-      std::fill(acc.begin(), acc.end(), 0.0f);
+      std::memset(acc, 0, static_cast<size_t>(D) * sizeof(float));
       float m_val = std::isfinite(sink_ptr[h]) ? sink_ptr[h] : -std::numeric_limits<float>::infinity();
       float l_val = std::isfinite(sink_ptr[h]) ? 1.0f : 0.0f;
 
@@ -777,12 +789,12 @@ at::Tensor sparse_attention_cpu(
           if (is_quant_cache) {
             if (is_extra) {
               dequant_row_scalar(
-                  kv_row.data(), extra_cache.const_data_ptr<uint8_t>(), extra_cache.stride(0), extra_page_size, extra_addr_val, slot);
+                  kv_row, extra_cache.const_data_ptr<uint8_t>(), extra_cache.stride(0), extra_page_size, extra_addr_val, slot);
             } else {
               dequant_row_scalar(
-                  kv_row.data(), swa_cache.const_data_ptr<uint8_t>(), swa_cache.stride(0), swa_page_size, swa_addr_val, slot);
+                  kv_row, swa_cache.const_data_ptr<uint8_t>(), swa_cache.stride(0), swa_page_size, swa_addr_val, slot);
             }
-            kv_ptr = kv_row.data();
+            kv_ptr = kv_row;
           } else {
             kv_ptr = (is_extra ? extra_f.const_data_ptr<float>() : swa_f.const_data_ptr<float>()) + slot * D;
           }
@@ -892,9 +904,16 @@ void fp4_indexer_logits_amx_bf16(
   const int64_t TB = (T + kIdxBlockT - 1) / kIdxBlockT;
   const int64_t NB = (L + kIdxBlockN - 1) / kIdxBlockN;
 
+  constexpr int64_t kMaxStackH = 64;
+  at::Tensor S_ws;
+  if (H > kMaxStackH) {
+    const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+    S_ws = at::empty({num_threads, H * kIdxBlockN}, at::TensorOptions().dtype(at::kFloat));
+  }
   at::parallel_for(0, TB * NB, 1, [&](int64_t begin, int64_t end) {
     alignas(64) at::BFloat16 K_vnni[64 * kIdxBlockN * 2];  // 8 KB L1-resident
-    std::vector<float> S_buf(static_cast<size_t>(H * kIdxBlockN));
+    alignas(64) float S_stack[kMaxStackH * kIdxBlockN];
+    float* S_buf = (H > kMaxStackH) ? (S_ws.data_ptr<float>() + at::get_thread_num() * (H * kIdxBlockN)) : S_stack;
     const __m512 zero_v = _mm512_setzero_ps();
 
     for (int64_t task = begin; task < end; ++task) {
@@ -940,7 +959,7 @@ void fp4_indexer_logits_amx_bf16(
             /* add_C */ false,
             /* A     */ q_ptr + t * H * 128,
             /* B     */ K_vnni,
-            /* C     */ S_buf.data());
+            /* C     */ S_buf);
 
         // 3. Fused AVX512 ReLU + weighted head sum directly from S_buf in L1
         const float* w_row = w_ptr + t * H;
@@ -948,7 +967,7 @@ void fp4_indexer_logits_amx_bf16(
         __m512 acc1 = zero_v;
         for (int64_t h = 0; h < H; ++h) {
           const __m512 wh = _mm512_set1_ps(w_row[h]);
-          const float* s_row = S_buf.data() + h * kIdxBlockN;
+          const float* s_row = S_buf + h * kIdxBlockN;
           acc0 = _mm512_fmadd_ps(wh, _mm512_max_ps(_mm512_loadu_ps(s_row), zero_v), acc0);
           acc1 = _mm512_fmadd_ps(wh, _mm512_max_ps(_mm512_loadu_ps(s_row + 16), zero_v), acc1);
         }
@@ -1112,10 +1131,30 @@ std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
   int64_t* sel_ptr = selected.data_ptr<int64_t>();
   int32_t* pub_ptr = publish ? published.data_ptr<int32_t>() : nullptr;
 
+  using ScoreSlot = std::pair<float, int64_t>;
+  using ScoreBlk = std::pair<float, int32_t>;
+  constexpr int64_t kMaxStackItems = 2048;
+  constexpr int64_t kMaxStackBlks = 256;
+  const int64_t max_blocks = publish ? ((L + candidate_block_size - 1) / candidate_block_size) : 0;
+  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+  at::Tensor items_ws, blks_ws;
+  if (L > kMaxStackItems) {
+    items_ws = at::empty({num_threads, L * static_cast<int64_t>(sizeof(ScoreSlot))}, at::TensorOptions().dtype(at::kByte));
+  }
+  if (max_blocks > kMaxStackBlks) {
+    blks_ws = at::empty({num_threads, max_blocks * static_cast<int64_t>(sizeof(ScoreBlk))}, at::TensorOptions().dtype(at::kByte));
+  }
+
   at::parallel_for(0, T, 1, [&](int64_t begin, int64_t end) {
-    std::vector<std::pair<float, int64_t>> items;
-    std::vector<std::pair<float, int32_t>> blk_items;
-    items.reserve(static_cast<size_t>(L));
+    alignas(64) ScoreSlot items_stack[kMaxStackItems];
+    alignas(64) ScoreBlk blk_stack[kMaxStackBlks];
+    const int tid = at::get_thread_num();
+    ScoreSlot* items = (L > kMaxStackItems)
+                           ? reinterpret_cast<ScoreSlot*>(items_ws.data_ptr<uint8_t>() + tid * L * static_cast<int64_t>(sizeof(ScoreSlot)))
+                           : items_stack;
+    ScoreBlk* blk_items = (max_blocks > kMaxStackBlks)
+                              ? reinterpret_cast<ScoreBlk*>(blks_ws.data_ptr<uint8_t>() + tid * max_blocks * static_cast<int64_t>(sizeof(ScoreBlk)))
+                              : blk_stack;
 
     for (int64_t t = begin; t < end; ++t) {
       const int64_t len = std::min<int64_t>(lengths_ptr[t], L);
@@ -1129,7 +1168,6 @@ std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
         const int64_t bs = candidate_block_size;
         const int64_t num_blocks = (len + bs - 1) / bs;
         const int64_t last_blk = (len - 1) / bs;
-        blk_items.resize(static_cast<size_t>(num_blocks));
         for (int64_t b = 0; b < num_blocks; ++b) {
           float bmax = -std::numeric_limits<float>::infinity();
           if (b == last_blk) {
@@ -1142,26 +1180,24 @@ std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
               if (v > bmax) bmax = v;
             }
           }
-          blk_items[static_cast<size_t>(b)] = {bmax, static_cast<int32_t>(b)};
+          blk_items[b] = {bmax, static_cast<int32_t>(b)};
         }
         const int64_t k_pub = std::min<int64_t>(candidate_topk_blocks, num_blocks);
         if (k_pub < num_blocks) {
           std::nth_element(
-              blk_items.begin(),
-              blk_items.begin() + k_pub,
-              blk_items.end(),
+              blk_items,
+              blk_items + k_pub,
+              blk_items + num_blocks,
               [](const auto& a, const auto& b) { return a.first > b.first; });
         }
         int32_t* p_dst = pub_ptr + t * candidate_topk_blocks;
         for (int64_t i = 0; i < k_pub; ++i) {
-          p_dst[i] = (blk_items[static_cast<size_t>(i)].first > -std::numeric_limits<float>::infinity())
-                         ? blk_items[static_cast<size_t>(i)].second
-                         : -1;
+          p_dst[i] = (blk_items[i].first > -std::numeric_limits<float>::infinity()) ? blk_items[i].second : -1;
         }
       }
 
       // 2. Collect finite (score, slot) pairs (filtered by candidate blocks if consumer layer)
-      items.clear();
+      int64_t n_valid = 0;
       if (cand_ptr != nullptr) {
         const int32_t* c_row = cand_ptr + t * cand_k;
         const int64_t bs = candidate_block_size;
@@ -1174,7 +1210,7 @@ std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
           for (int64_t p = p0; p < p1; ++p) {
             const float v = s_row[p];
             if (std::isfinite(v)) {
-              items.emplace_back(v, slots_ptr[p]);
+              items[n_valid++] = {v, slots_ptr[p]};
             }
           }
         }
@@ -1182,23 +1218,22 @@ std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
         for (int64_t p = 0; p < len; ++p) {
           const float v = s_row[p];
           if (std::isfinite(v)) {
-            items.emplace_back(v, slots_ptr[p]);
+            items[n_valid++] = {v, slots_ptr[p]};
           }
         }
       }
 
-      const int64_t n_valid = static_cast<int64_t>(items.size());
       const int64_t cnt = std::min<int64_t>(topk, n_valid);
       if (cnt < n_valid) {
         std::nth_element(
-            items.begin(),
-            items.begin() + cnt,
-            items.end(),
+            items,
+            items + cnt,
+            items + n_valid,
             [](const auto& a, const auto& b) { return a.first > b.first; });
       }
       int64_t* sel_dst = sel_ptr + t * topk;
       for (int64_t i = 0; i < cnt; ++i) {
-        sel_dst[i] = items[static_cast<size_t>(i)].second;
+        sel_dst[i] = items[i].second;
       }
     }
   });

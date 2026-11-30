@@ -163,21 +163,29 @@ void copy_all_layer_kv_cache_cpu(
   const uint64_t* __restrict__ ptrs = reinterpret_cast<const uint64_t*>(data_ptrs.data_ptr());
   const int64_t* __restrict__ stride_ptr = strides.data_ptr<int64_t>();
 
+  int64_t max_stride = 0;
+  for (int64_t b = 0; b < num_bufs; ++b) {
+    max_stride = std::max(max_stride, stride_ptr[b]);
+  }
+  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+  const int64_t thread_bytes = num_locs * max_stride;
+  at::Tensor staging_buf = at::empty({num_threads, thread_bytes}, at::TensorOptions().dtype(at::kByte));
+  uint8_t* staging_base = staging_buf.data_ptr<uint8_t>();
+
   AT_DISPATCH_INDEX_TYPES(tgt_loc.scalar_type(), "copy_all_layer_kv_cache_cpu", [&] {
     const index_t* __restrict__ tgt_ptr = tgt_loc.data_ptr<index_t>();
     const index_t* __restrict__ src_ptr = src_loc.data_ptr<index_t>();
 
     at::parallel_for(0, num_bufs, 0, [&](int64_t begin, int64_t end) {
-      std::vector<uint8_t> staging;
+      uint8_t* staging = staging_base + at::get_thread_num() * thread_bytes;
       for (int64_t b = begin; b < end; ++b) {
         uint8_t* base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(ptrs[b]));
         const int64_t stride = stride_ptr[b];
-        staging.resize(num_locs * stride);
         for (int64_t i = 0; i < num_locs; ++i) {
-          std::memcpy(staging.data() + i * stride, base + src_ptr[i] * stride, stride);
+          std::memcpy(staging + i * stride, base + src_ptr[i] * stride, stride);
         }
         for (int64_t i = 0; i < num_locs; ++i) {
-          std::memcpy(base + tgt_ptr[i] * stride, staging.data() + i * stride, stride);
+          std::memcpy(base + tgt_ptr[i] * stride, staging + i * stride, stride);
         }
       }
     });
@@ -715,27 +723,34 @@ void rope_fake_quant_fp4_impl(
     int64_t max_pos,
     bool compressed_kv) {
   const int64_t total_rows = T * rows_per_tok;
+  constexpr int64_t kMaxStackD = 512;
+  at::Tensor work_buf;
+  if (D > kMaxStackD) {
+    const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
+    work_buf = at::empty({num_threads, D}, at::TensorOptions().dtype(at::kFloat));
+  }
   at::parallel_for(0, total_rows, 0, [&](int64_t begin, int64_t end) {
-    std::vector<float> buf(static_cast<size_t>(D));
+    alignas(64) float stack_buf[kMaxStackD];
+    float* buf = (D > kMaxStackD) ? (work_buf.data_ptr<float>() + at::get_thread_num() * D) : stack_buf;
     for (int64_t r = begin; r < end; ++r) {
       const int64_t t = r / rows_per_tok;
       const int64_t f_idx = (pos_ptr != nullptr) ? std::clamp<int64_t>(pos_ptr[t], 0, max_pos - 1) : t;
-      load_row_to_f32(buf.data(), in_ptr + r * D, D);
-      rope_interleaved_f32_inplace(buf.data() + (D - rope_dim), freqs_ptr + f_idx * rope_dim, rope_dim);
+      load_row_to_f32(buf, in_ptr + r * D, D);
+      rope_interleaved_f32_inplace(buf + (D - rope_dim), freqs_ptr + f_idx * rope_dim, rope_dim);
       // Match rope_tail's dtype rounding boundary before FP4 quantization
       if constexpr (is_reduced_floating_point_v<scalar_t>) {
         for (int64_t d = D - rope_dim; d < D; ++d) {
           buf[d] = static_cast<float>(static_cast<scalar_t>(buf[d]));
         }
       }
-      fake_quant_fp4_row_f32(buf.data(), D, compressed_kv);
+      fake_quant_fp4_row_f32(buf, D, compressed_kv);
       scalar_t* dst = out_ptr + r * D;
       int64_t d = 0;
       if constexpr (is_reduced_floating_point_v<scalar_t>) {
         using fVec = at::vec::Vectorized<float>;
         constexpr int64_t kBVec = 2 * fVec::size();
         for (; d + kBVec <= D; d += kBVec) {
-          store_float_vec2(dst + d, fVec::loadu(buf.data() + d), fVec::loadu(buf.data() + d + fVec::size()));
+          store_float_vec2(dst + d, fVec::loadu(buf + d), fVec::loadu(buf + d + fVec::size()));
         }
       }
       for (; d < D; ++d) {
