@@ -2482,6 +2482,17 @@ def hc_mix_stats_sinkhorn(
     The split-K kernel fixes the reduction order; sinkhorn uses the Triton port's
     transcendental lowering, which differs from TileLang.
     """
+    if x_flat.device.type == "cpu":
+        return torch.ops.sgl_kernel.hc_mix_stats_sinkhorn_cpu(
+            x_flat.contiguous(),
+            hc_fn.contiguous(),
+            hc_scale,
+            hc_base,
+            hc_mult,
+            sinkhorn_iters,
+            rms_eps,
+            hc_eps,
+        )
     assert x_flat.dim() == 2 and hc_fn.dim() == 2
     assert x_flat.stride(1) == 1 and hc_fn.stride(1) == 1
     assert hc_fn.dtype == torch.float32

@@ -110,6 +110,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
     int64_t hc_mult,
     int64_t sinkhorn_iters,
     double eps);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
+    const at::Tensor& x_flat,
+    const at::Tensor& hc_fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    int64_t hc_mult,
+    int64_t sinkhorn_iters,
+    double rms_eps,
+    double eps);
 at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre, int64_t hc);
 at::Tensor
 mhc_post_cpu(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_mix, const at::Tensor& comb);
@@ -782,6 +791,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "hc_split_sinkhorn_cpu(Tensor mixes, Tensor scale, Tensor base, int hc_mult, int sinkhorn_iters, "
       "float eps) -> (Tensor, Tensor, Tensor)");
   m.impl("hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
+  m.def(
+      "hc_mix_stats_sinkhorn_cpu(Tensor x_flat, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, int hc_mult, int "
+      "sinkhorn_iters, float rms_eps, float eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_mix_stats_sinkhorn_cpu", torch::kCPU, &hc_mix_stats_sinkhorn_cpu);
   m.def("hc_combine_cpu(Tensor x_flat, Tensor pre, int hc) -> Tensor");
   m.impl("hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
   m.def("mhc_post_cpu(Tensor x, Tensor residual, Tensor post_mix, Tensor comb) -> Tensor");

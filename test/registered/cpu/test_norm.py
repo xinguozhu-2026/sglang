@@ -893,5 +893,32 @@ class TestDeepseekV4MHC:
         torch.testing.assert_close(actual_c, expected_c, atol=0, rtol=0)
 
 
+
+    def test_hc_mix_stats_sinkhorn_cpu(self):
+        from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn
+
+        torch.manual_seed(0)
+        K, H = 4, 256
+        D = K * H
+        mix_hc = 2 * K + K * K
+        fn = torch.randn(mix_hc, D, dtype=torch.float32) * 0.05
+        scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32)
+        base = torch.randn(mix_hc, dtype=torch.float32) * 0.1
+        for M in [1, 3, 5, 17]:
+            x = torch.randn(M, D, dtype=torch.bfloat16)
+            xf = x.float()
+            rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-20)
+            mixes = torch.nn.functional.linear(xf, fn) * rsqrt
+            pre_ref, post_ref, comb_ref = torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
+                mixes, scale, base, K, 20, 1e-6
+            )
+            pre, post, comb = hc_mix_stats_sinkhorn(
+                x, fn, scale, base, K, 20, 1e-20, 1e-6
+            )
+            torch.testing.assert_close(pre, pre_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(post, post_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(comb, comb_ref, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
