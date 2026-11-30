@@ -224,13 +224,16 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
             "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
         )
         return KVLayout.V4, None
-    if mode == "v4":
-        return KVLayout.V4, None if option == "auto" else option
-    assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     if is_cpu():
         # CPU uses CUDA-aligned V4.1 layouts: interleaved MXFP8 (528 B/tok) for window KV
         # and interleaved FP4 (288 B/tok, E2M1 + per-16 E4M3 scales) for ratio-1/2 compressed KV.
-        return (KVLayout.V41 if mode == "v41" else KVLayout.V41_NEW), option
+        return (
+            (KVLayout.V41 if mode == "v41" else KVLayout.V41_NEW),
+            None if option == "auto" else option,
+        )
+    if mode == "v4":
+        return KVLayout.V4, None if option == "auto" else option
+    assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
     is_sm100 = current_arch().is_sm(10)
     if _is_hip:
         supported = (
