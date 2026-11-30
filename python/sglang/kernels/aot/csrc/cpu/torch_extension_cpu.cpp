@@ -343,6 +343,14 @@ at::Tensor fp4_indexer_logits_cpu(
     const at::Tensor& index_k_cache,
     const at::Tensor& slots,
     int64_t page_size);
+std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
+    const at::Tensor& scores,
+    const at::Tensor& slots,
+    const at::Tensor& lengths,
+    int64_t topk,
+    const std::optional<at::Tensor>& candidate_blocks,
+    int64_t candidate_block_size,
+    int64_t candidate_topk_blocks);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -962,6 +970,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fp4_indexer_logits_cpu(Tensor q, Tensor weights, Tensor index_k_cache, "
       "Tensor slots, int page_size) -> Tensor");
   m.impl("fp4_indexer_logits_cpu", torch::kCPU, &fp4_indexer_logits_cpu);
+  m.def(
+      "indexer_select_topk_cpu(Tensor scores, Tensor slots, Tensor lengths, int topk, Tensor? candidate_blocks, "
+      "int candidate_block_size, int candidate_topk_blocks) -> (Tensor, Tensor)");
+  m.impl("indexer_select_topk_cpu", torch::kCPU, &indexer_select_topk_cpu);
 
   // flash attn
   m.def(

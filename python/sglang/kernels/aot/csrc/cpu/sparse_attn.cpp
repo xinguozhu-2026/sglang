@@ -296,13 +296,26 @@ void sparse_attention_amx_bf16(
 
   // Compact valid slots per token once up front (small: <= T * (W + K_sp))
   const int64_t max_per_tok = W + K_sp;
-  std::vector<SlotRef> compact_slots(static_cast<size_t>(T * max_per_tok));
-  std::vector<int64_t> valid_counts(static_cast<size_t>(T), 0);
+  constexpr int64_t kStackSlots = 1024;
+  SlotRef compact_stack[kStackSlots];
+  std::vector<SlotRef> compact_heap;
+  SlotRef* compact_ptr = compact_stack;
+  if (T * max_per_tok > kStackSlots) {
+    compact_heap.resize(static_cast<size_t>(T * max_per_tok));
+    compact_ptr = compact_heap.data();
+  }
+  int64_t valid_stack[16];
+  std::vector<int64_t> valid_heap;
+  int64_t* valid_counts = valid_stack;
+  if (T > 16) {
+    valid_heap.assign(static_cast<size_t>(T), 0);
+    valid_counts = valid_heap.data();
+  }
   int64_t max_valid = 0;
 
   if (T <= 4) {
     for (int64_t t = 0; t < T; ++t) {
-      SlotRef* dst = compact_slots.data() + t * max_per_tok;
+      SlotRef* dst = compact_ptr + t * max_per_tok;
       int64_t cnt = 0;
       const int64_t* s_row = swa_slot_ptr + t * W;
       for (int64_t j = 0; j < W; ++j) {
@@ -324,7 +337,7 @@ void sparse_attention_amx_bf16(
   } else {
     at::parallel_for(0, T, 0, [&](int64_t begin, int64_t end) {
       for (int64_t t = begin; t < end; ++t) {
-        SlotRef* dst = compact_slots.data() + t * max_per_tok;
+        SlotRef* dst = compact_ptr + t * max_per_tok;
         int64_t cnt = 0;
         const int64_t* s_row = swa_slot_ptr + t * W;
         for (int64_t j = 0; j < W; ++j) {
@@ -359,9 +372,22 @@ void sparse_attention_amx_bf16(
 
   if (num_splits == 1) {
     at::parallel_for(0, base_tasks, 1, [&](int64_t begin, int64_t end) {
-      std::vector<float> O_acc(kHeadTile * D);
-      std::vector<at::BFloat16> K_vnni(static_cast<size_t>((D / 2) * kBlockN * 2));
-      std::vector<at::BFloat16> V_vnni(static_cast<size_t>((kBlockN / 2) * D * 2));
+      alignas(64) float O_stack[kHeadTile * 512];
+      alignas(64) at::BFloat16 K_stack[256 * kBlockN * 2];
+      alignas(64) at::BFloat16 V_stack[(kBlockN / 2) * 512 * 2];
+      std::vector<float> O_heap;
+      std::vector<at::BFloat16> K_heap, V_heap;
+      float* O_acc = O_stack;
+      at::BFloat16* K_vnni = K_stack;
+      at::BFloat16* V_vnni = V_stack;
+      if (D > 512) {
+        O_heap.resize(static_cast<size_t>(kHeadTile * D));
+        K_heap.resize(static_cast<size_t>((D / 2) * kBlockN * 2));
+        V_heap.resize(static_cast<size_t>((kBlockN / 2) * D * 2));
+        O_acc = O_heap.data();
+        K_vnni = K_heap.data();
+        V_vnni = V_heap.data();
+      }
       alignas(64) float S_buf[kHeadTile * kBlockN];
       alignas(64) at::BFloat16 P_bf16[kHeadTile * kBlockN];
       float m_arr[kHeadTile];
@@ -372,7 +398,7 @@ void sparse_attention_amx_bf16(
         const int64_t h0 = (task % num_h_tiles) * kHeadTile;
         const int64_t bh = std::min(kHeadTile, H - h0);
 
-        std::memset(O_acc.data(), 0, static_cast<size_t>(bh * D) * sizeof(float));
+        std::memset(O_acc, 0, static_cast<size_t>(bh * D) * sizeof(float));
         for (int64_t hh = 0; hh < bh; ++hh) {
           const float s_init = sink_ptr[h0 + hh];
           if (std::isfinite(s_init)) {
@@ -387,11 +413,11 @@ void sparse_attention_amx_bf16(
         const int64_t cnt = valid_counts[t];
         if (cnt > 0) {
           run_amx_kv_slice(
-              O_acc.data(),
+              O_acc,
               m_arr,
               l_arr,
               q_ptr + (t * H + h0) * D,
-              compact_slots.data() + t * max_per_tok,
+              compact_ptr + t * max_per_tok,
               0,
               cnt,
               bh,
@@ -405,8 +431,8 @@ void sparse_attention_amx_bf16(
               extra_page_bytes,
               extra_page_size,
               extra_addr,
-              K_vnni.data(),
-              V_vnni.data(),
+              K_vnni,
+              V_vnni,
               S_buf,
               P_bf16);
         }
@@ -415,7 +441,7 @@ void sparse_attention_amx_bf16(
           const float denom = l_arr[hh];
           const float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
           const fVec inv_v(inv_l);
-          const float* o_src = O_acc.data() + hh * D;
+          const float* o_src = O_acc + hh * D;
           at::BFloat16* o_dst = out_ptr + (t * H + h0 + hh) * D;
           for (int64_t d = 0; d < D; d += 32) {
             store_float_vec2(o_dst + d, fVec::loadu(o_src + d) * inv_v, fVec::loadu(o_src + d + 16) * inv_v);
@@ -427,19 +453,39 @@ void sparse_attention_amx_bf16(
     return;
   }
 
-  // Split-KV FlashDecoding path: parallel over [T, num_h_tiles, num_splits]
-  std::vector<float> split_O(static_cast<size_t>(T * num_splits * H * D), 0.0f);
-  std::vector<float> split_m(static_cast<size_t>(T * num_splits * H), -std::numeric_limits<float>::infinity());
-  std::vector<float> split_l(static_cast<size_t>(T * num_splits * H), 0.0f);
+  // Split-KV FlashDecoding path: parallel over [T, num_h_tiles, num_splits].
+  // Allocate split_O uninitialized (each active split zeroes and writes directly into its slice).
+  const int64_t ml_total = T * num_splits * H;
+  at::Tensor split_O_buf = at::empty({ml_total, D}, at::TensorOptions().dtype(at::kFloat));
+  float* split_O = split_O_buf.data_ptr<float>();
+  constexpr int64_t kStackML = 2048;
+  float split_m_stack[kStackML];
+  float split_l_stack[kStackML];
+  std::vector<float> split_m_heap, split_l_heap;
+  float* split_m = split_m_stack;
+  float* split_l = split_l_stack;
+  if (ml_total > kStackML) {
+    split_m_heap.resize(static_cast<size_t>(ml_total));
+    split_l_heap.resize(static_cast<size_t>(ml_total));
+    split_m = split_m_heap.data();
+    split_l = split_l_heap.data();
+  }
 
   const int64_t total_tasks = base_tasks * num_splits;
   at::parallel_for(0, total_tasks, 1, [&](int64_t begin, int64_t end) {
-    std::vector<at::BFloat16> K_vnni(static_cast<size_t>((D / 2) * kBlockN * 2));
-    std::vector<at::BFloat16> V_vnni(static_cast<size_t>((kBlockN / 2) * D * 2));
+    alignas(64) at::BFloat16 K_stack[256 * kBlockN * 2];
+    alignas(64) at::BFloat16 V_stack[(kBlockN / 2) * 512 * 2];
+    std::vector<at::BFloat16> K_heap, V_heap;
+    at::BFloat16* K_vnni = K_stack;
+    at::BFloat16* V_vnni = V_stack;
+    if (D > 512) {
+      K_heap.resize(static_cast<size_t>((D / 2) * kBlockN * 2));
+      V_heap.resize(static_cast<size_t>((kBlockN / 2) * D * 2));
+      K_vnni = K_heap.data();
+      V_vnni = V_heap.data();
+    }
     alignas(64) float S_buf[kHeadTile * kBlockN];
     alignas(64) at::BFloat16 P_bf16[kHeadTile * kBlockN];
-    alignas(64) float O_local[kHeadTile * 512];
-    std::vector<float> O_dyn;
 
     for (int64_t task = begin; task < end; ++task) {
       const int64_t sp = task % num_splits;
@@ -448,22 +494,21 @@ void sparse_attention_amx_bf16(
       const int64_t h0 = (th % num_h_tiles) * kHeadTile;
       const int64_t bh = std::min(kHeadTile, H - h0);
 
+      const int64_t base_ml = (t * num_splits + sp) * H + h0;
       const int64_t cnt = valid_counts[t];
       const int64_t chunk = ((cnt + num_splits - 1) / num_splits + kBlockN - 1) / kBlockN * kBlockN;
       const int64_t s_begin = std::min(cnt, sp * chunk);
       const int64_t s_end = std::min(cnt, s_begin + chunk);
       if (s_begin >= s_end) {
+        for (int64_t hh = 0; hh < bh; ++hh) {
+          split_m[base_ml + hh] = -std::numeric_limits<float>::infinity();
+          split_l[base_ml + hh] = 0.0f;
+        }
         continue;
       }
 
-      float* o_ptr = nullptr;
-      if (D <= 512) {
-        o_ptr = O_local;
-      } else {
-        O_dyn.resize(static_cast<size_t>(bh * D));
-        o_ptr = O_dyn.data();
-      }
-      std::memset(o_ptr, 0, static_cast<size_t>(bh * D) * sizeof(float));
+      float* dst_o = split_O + base_ml * D;
+      std::memset(dst_o, 0, static_cast<size_t>(bh * D) * sizeof(float));
 
       float m_arr[kHeadTile];
       float l_arr[kHeadTile];
@@ -473,11 +518,11 @@ void sparse_attention_amx_bf16(
       }
 
       run_amx_kv_slice(
-          o_ptr,
+          dst_o,
           m_arr,
           l_arr,
           q_ptr + (t * H + h0) * D,
-          compact_slots.data() + t * max_per_tok,
+          compact_ptr + t * max_per_tok,
           s_begin,
           s_end,
           bh,
@@ -491,14 +536,11 @@ void sparse_attention_amx_bf16(
           extra_page_bytes,
           extra_page_size,
           extra_addr,
-          K_vnni.data(),
-          V_vnni.data(),
+          K_vnni,
+          V_vnni,
           S_buf,
           P_bf16);
 
-      const int64_t base_ml = (t * num_splits + sp) * H + h0;
-      float* dst_o = split_O.data() + base_ml * D;
-      std::memcpy(dst_o, o_ptr, static_cast<size_t>(bh * D) * sizeof(float));
       for (int64_t hh = 0; hh < bh; ++hh) {
         split_m[base_ml + hh] = m_arr[hh];
         split_l[base_ml + hh] = l_arr[hh];
@@ -509,7 +551,13 @@ void sparse_attention_amx_bf16(
 
   // Merge splits across [T, H] with attn_sink
   at::parallel_for(0, T * H, 1, [&](int64_t begin, int64_t end) {
-    std::vector<float> acc(static_cast<size_t>(D));
+    alignas(64) float acc_stack[512];
+    std::vector<float> acc_heap;
+    float* acc = acc_stack;
+    if (D > 512) {
+      acc_heap.resize(static_cast<size_t>(D));
+      acc = acc_heap.data();
+    }
     for (int64_t idx = begin; idx < end; ++idx) {
       const int64_t t = idx / H;
       const int64_t h = idx % H;
@@ -523,7 +571,7 @@ void sparse_attention_amx_bf16(
         if (ms > m_max) m_max = ms;
       }
 
-      std::memset(acc.data(), 0, static_cast<size_t>(D) * sizeof(float));
+      std::memset(acc, 0, static_cast<size_t>(D) * sizeof(float));
       float l_tot = std::isfinite(sink_ptr[h]) ? std::exp(sink_ptr[h] - m_max) : 0.0f;
 
       for (int64_t sp = 0; sp < num_splits; ++sp) {
@@ -533,10 +581,10 @@ void sparse_attention_amx_bf16(
         const float w = std::exp(split_m[ml_idx] - m_max);
         l_tot += ls * w;
         const __m512 w_v = _mm512_set1_ps(w);
-        const float* src = split_O.data() + ml_idx * D;
+        const float* src = split_O + ml_idx * D;
         for (int64_t d = 0; d < D; d += 16) {
-          __m512 a = _mm512_fmadd_ps(_mm512_loadu_ps(src + d), w_v, _mm512_loadu_ps(acc.data() + d));
-          _mm512_storeu_ps(acc.data() + d, a);
+          __m512 a = _mm512_fmadd_ps(_mm512_loadu_ps(src + d), w_v, _mm512_loadu_ps(acc + d));
+          _mm512_storeu_ps(acc + d, a);
         }
       }
 
@@ -544,7 +592,7 @@ void sparse_attention_amx_bf16(
       const fVec inv_v(inv_l);
       at::BFloat16* o_dst = out_ptr + idx * D;
       for (int64_t d = 0; d < D; d += 32) {
-        store_float_vec2(o_dst + d, fVec::loadu(acc.data() + d) * inv_v, fVec::loadu(acc.data() + d + 16) * inv_v);
+        store_float_vec2(o_dst + d, fVec::loadu(acc + d) * inv_v, fVec::loadu(acc + d + 16) * inv_v);
       }
     }
   });
@@ -1007,4 +1055,153 @@ at::Tensor fp4_indexer_logits_cpu(
   });
   return out;
 #endif
+}
+
+
+// Vectorized C++ replacement for the per-row Python top-k and two-level candidate-block
+// selection loop in the sparse indexer.
+std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
+    const at::Tensor& scores,
+    const at::Tensor& slots,
+    const at::Tensor& lengths,
+    int64_t topk,
+    const std::optional<at::Tensor>& candidate_blocks,
+    int64_t candidate_block_size,
+    int64_t candidate_topk_blocks) {
+  CHECK_INPUT(scores);
+  CHECK_DIM(2, scores);
+  TORCH_CHECK(scores.scalar_type() == at::kFloat, "indexer_select_topk_cpu: scores must be float32");
+  CHECK_DIM(1, slots);
+  CHECK_DIM(1, lengths);
+
+  const int64_t T = scores.size(0);
+  const int64_t L = scores.size(1);
+  CHECK_EQ(slots.size(0), L);
+  CHECK_EQ(lengths.size(0), T);
+
+  at::Tensor slots_i64 = (slots.scalar_type() == at::kLong && slots.is_contiguous())
+                             ? slots
+                             : slots.to(at::kLong).contiguous();
+  at::Tensor lengths_i64 = (lengths.scalar_type() == at::kLong && lengths.is_contiguous())
+                               ? lengths
+                               : lengths.to(at::kLong).contiguous();
+
+  at::Tensor selected = at::full({T, topk}, -1, scores.options().dtype(at::kLong));
+  const bool publish = (candidate_topk_blocks > 0);
+  at::Tensor published = publish ? at::full({T, candidate_topk_blocks}, -1, scores.options().dtype(at::kInt))
+                                 : at::empty({0, 0}, scores.options().dtype(at::kInt));
+  if (T == 0 || L == 0) {
+    return std::make_tuple(selected, published);
+  }
+
+  at::Tensor cand_i32;
+  const int32_t* cand_ptr = nullptr;
+  int64_t cand_k = 0;
+  if (candidate_blocks.has_value()) {
+    const auto& cb = candidate_blocks.value();
+    CHECK_DIM(2, cb);
+    CHECK_EQ(cb.size(0), T);
+    cand_i32 = (cb.scalar_type() == at::kInt && cb.is_contiguous()) ? cb : cb.to(at::kInt).contiguous();
+    cand_ptr = cand_i32.const_data_ptr<int32_t>();
+    cand_k = cand_i32.size(1);
+  }
+
+  const float* scores_ptr = scores.const_data_ptr<float>();
+  const int64_t* slots_ptr = slots_i64.const_data_ptr<int64_t>();
+  const int64_t* lengths_ptr = lengths_i64.const_data_ptr<int64_t>();
+  int64_t* sel_ptr = selected.data_ptr<int64_t>();
+  int32_t* pub_ptr = publish ? published.data_ptr<int32_t>() : nullptr;
+
+  at::parallel_for(0, T, 1, [&](int64_t begin, int64_t end) {
+    std::vector<std::pair<float, int64_t>> items;
+    std::vector<std::pair<float, int32_t>> blk_items;
+    items.reserve(static_cast<size_t>(L));
+
+    for (int64_t t = begin; t < end; ++t) {
+      const int64_t len = std::min<int64_t>(lengths_ptr[t], L);
+      if (len <= 0) {
+        continue;
+      }
+      const float* s_row = scores_ptr + t * L;
+
+      // 1. Candidate source: block-amax + always keep newest block (last_blk -> +inf)
+      if (publish) {
+        const int64_t bs = candidate_block_size;
+        const int64_t num_blocks = (len + bs - 1) / bs;
+        const int64_t last_blk = (len - 1) / bs;
+        blk_items.resize(static_cast<size_t>(num_blocks));
+        for (int64_t b = 0; b < num_blocks; ++b) {
+          float bmax = -std::numeric_limits<float>::infinity();
+          if (b == last_blk) {
+            bmax = std::numeric_limits<float>::infinity();
+          } else {
+            const int64_t p0 = b * bs;
+            const int64_t p1 = std::min<int64_t>(len, p0 + bs);
+            for (int64_t p = p0; p < p1; ++p) {
+              const float v = s_row[p];
+              if (v > bmax) bmax = v;
+            }
+          }
+          blk_items[static_cast<size_t>(b)] = {bmax, static_cast<int32_t>(b)};
+        }
+        const int64_t k_pub = std::min<int64_t>(candidate_topk_blocks, num_blocks);
+        if (k_pub < num_blocks) {
+          std::nth_element(
+              blk_items.begin(),
+              blk_items.begin() + k_pub,
+              blk_items.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+        }
+        int32_t* p_dst = pub_ptr + t * candidate_topk_blocks;
+        for (int64_t i = 0; i < k_pub; ++i) {
+          p_dst[i] = (blk_items[static_cast<size_t>(i)].first > -std::numeric_limits<float>::infinity())
+                         ? blk_items[static_cast<size_t>(i)].second
+                         : -1;
+        }
+      }
+
+      // 2. Collect finite (score, slot) pairs (filtered by candidate blocks if consumer layer)
+      items.clear();
+      if (cand_ptr != nullptr) {
+        const int32_t* c_row = cand_ptr + t * cand_k;
+        const int64_t bs = candidate_block_size;
+        for (int64_t c = 0; c < cand_k; ++c) {
+          const int64_t blk = static_cast<int64_t>(c_row[c]);
+          if (blk < 0) continue;
+          const int64_t p0 = blk * bs;
+          if (p0 >= len) continue;
+          const int64_t p1 = std::min<int64_t>(len, p0 + bs);
+          for (int64_t p = p0; p < p1; ++p) {
+            const float v = s_row[p];
+            if (std::isfinite(v)) {
+              items.emplace_back(v, slots_ptr[p]);
+            }
+          }
+        }
+      } else {
+        for (int64_t p = 0; p < len; ++p) {
+          const float v = s_row[p];
+          if (std::isfinite(v)) {
+            items.emplace_back(v, slots_ptr[p]);
+          }
+        }
+      }
+
+      const int64_t n_valid = static_cast<int64_t>(items.size());
+      const int64_t cnt = std::min<int64_t>(topk, n_valid);
+      if (cnt < n_valid) {
+        std::nth_element(
+            items.begin(),
+            items.begin() + cnt,
+            items.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+      }
+      int64_t* sel_dst = sel_ptr + t * topk;
+      for (int64_t i = 0; i < cnt; ++i) {
+        sel_dst[i] = items[static_cast<size_t>(i)].second;
+      }
+    }
+  });
+
+  return std::make_tuple(selected, published);
 }

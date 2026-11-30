@@ -479,6 +479,9 @@ class IntelAMXAttnBackend(AttentionBackend):
         self._dsv4_meta: dict | None = None
         self.dsv4_sparse_attn_fwd = torch.ops.sgl_kernel.sparse_attention_cpu
         self.dsv4_fp4_indexer_logits = torch.ops.sgl_kernel.fp4_indexer_logits_cpu
+        self.dsv4_indexer_select_topk = torch.ops.sgl_kernel.indexer_select_topk_cpu
+        self._dsv4_win_arange = torch.arange(self.dsv4_window, dtype=torch.long)
+        self._dsv4_cand_arange_cache: dict[int, torch.Tensor] = {}
         return True
 
     def _init_dsv4_forward_metadata(self, forward_batch: ForwardBatch) -> None:
@@ -501,7 +504,7 @@ class IntelAMXAttnBackend(AttentionBackend):
             forward_batch.positions[:, None]
             - self.dsv4_window
             + 1
-            + torch.arange(self.dsv4_window, device=forward_batch.positions.device)
+            + self._dsv4_win_arange
         )
         full_slots = self.req_to_token[
             req_indices[:, None], win_positions.clamp_min(0)
@@ -604,27 +607,27 @@ class IntelAMXAttnBackend(AttentionBackend):
         )
 
     def _dsv4_index(self, layer, x, q_lora, req, pos) -> None:
-        from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
-            candidate_block_mask,
-            select_candidate_block_ids,
-        )
-
         meta = self._dsv4_meta
         assert meta is not None, "init_forward_metadata must run before _dsv4_index"
         indexer = layer.indexer
         ratio = layer.compress_ratio
         query = indexer.queries(q_lora, layer.freqs_cis, positions=pos)
         weights = indexer.head_weights(x)
-        selected = torch.full((pos.numel(), self.dsv4_topk), -1, dtype=torch.long)
-        published: list[torch.Tensor] = [
-            torch.empty(0, dtype=torch.long) for _ in range(pos.numel())
-        ]
+        n_rows = pos.numel()
+        selected = torch.full((n_rows, self.dsv4_topk), -1, dtype=torch.long)
+        published = (
+            torch.full(
+                (n_rows, indexer.candidate_topk_blocks), -1, dtype=torch.int32
+            )
+            if indexer.is_candidate_source
+            else None
+        )
 
+        lengths_all = (pos + 1) // ratio
         req_list = req.tolist()
-        pos_list = pos.tolist()
+        len_list = lengths_all.tolist()
         max_len_per_req: dict[int, int] = {}
-        for request, position in zip(req_list, pos_list):
-            length = (position + 1) // ratio
+        for request, length in zip(req_list, len_list):
             if length > max_len_per_req.get(request, 0):
                 max_len_per_req[request] = length
 
@@ -638,12 +641,15 @@ class IntelAMXAttnBackend(AttentionBackend):
                     request, max_len, ratio
                 )
 
-        n_rows = len(req_list)
+        candidates = meta["candidates"] if indexer.uses_candidates else None
+        if indexer.uses_candidates:
+            assert candidates is not None, "CSA2 candidate source has not run yet"
+
         r0 = 0
         tile_limit = 64
         while r0 < n_rows:
             request = req_list[r0]
-            len0 = (pos_list[r0] + 1) // ratio
+            len0 = len_list[r0]
             if len0 == 0:
                 r0 += 1
                 continue
@@ -653,27 +659,28 @@ class IntelAMXAttnBackend(AttentionBackend):
                 r1 < n_rows
                 and (r1 - r0) < tile_limit
                 and req_list[r1] == request
-                and ((pos_list[r1] + 1) // ratio) > 0
+                and len_list[r1] > 0
             ):
-                tile_max_len = max(tile_max_len, (pos_list[r1] + 1) // ratio)
+                if len_list[r1] > tile_max_len:
+                    tile_max_len = len_list[r1]
                 r1 += 1
 
             all_slots = req_slots[request]
-            # Fast single-row candidate-filtered decode: only scan candidate slots in MXFP4 cache!
-            if indexer.uses_candidates and (r1 - r0) == 1:
-                candidates = meta["candidates"]
-                assert candidates is not None, (
-                    "CSA2 candidate source has not run yet"
-                )
+            # Fast single-row candidate-filtered decode: only scan candidate slots in MXFP4 cache.
+            if candidates is not None and (r1 - r0) == 1:
                 length = len0
                 cand_blocks = candidates[r0]
-                if cand_blocks.numel() * indexer.candidate_block_size < length:
-                    bs = indexer.candidate_block_size
+                bs = indexer.candidate_block_size
+                valid_blocks = cand_blocks[cand_blocks >= 0]
+                if valid_blocks.numel() * bs < length:
+                    bs_arange = self._dsv4_cand_arange_cache.get(bs)
+                    if bs_arange is None:
+                        bs_arange = torch.arange(bs, dtype=torch.long)
+                        self._dsv4_cand_arange_cache[bs] = bs_arange
                     cand_pos = (
-                        cand_blocks[:, None] * bs
-                        + torch.arange(bs, dtype=torch.long)
+                        valid_blocks.to(torch.long)[:, None] * bs + bs_arange
                     ).reshape(-1)
-                    cand_pos = cand_pos[(cand_pos >= 0) & (cand_pos < length)]
+                    cand_pos = cand_pos[cand_pos < length]
                     if cand_pos.numel() > 0:
                         cand_slots = all_slots[cand_pos]
                         cand_scores = self.dsv4_fp4_indexer_logits(
@@ -689,43 +696,30 @@ class IntelAMXAttnBackend(AttentionBackend):
                     r0 = r1
                     continue
 
+            tile_slots = all_slots[:tile_max_len]
             tile_scores = self.dsv4_fp4_indexer_logits(
                 query[r0:r1],
                 weights[r0:r1],
                 idx_buf,
-                all_slots[:tile_max_len],
+                tile_slots,
                 idx_page_size,
             )
-            for local_i, row in enumerate(range(r0, r1)):
-                length = (pos_list[row] + 1) // ratio
-                slots = all_slots[:length]
-                scores = tile_scores.select(0, local_i)[:length]
-                if indexer.is_candidate_source:
-                    published[row] = select_candidate_block_ids(
-                        scores.unsqueeze(0),
-                        length,
-                        topk_blocks=indexer.candidate_topk_blocks,
-                        block_size=indexer.candidate_block_size,
-                    ).select(0, 0)
-                elif indexer.uses_candidates:
-                    candidates = meta["candidates"]
-                    assert candidates is not None, (
-                        "CSA2 candidate source has not run yet"
-                    )
-                    allowed = candidate_block_mask(
-                        candidates[row],
-                        width=length,
-                        block_size=indexer.candidate_block_size,
-                    )
-                    scores = scores.masked_fill(~allowed, -torch.inf)
-                count = min(self.dsv4_topk, length)
-                indices = scores.topk(count, sorted=False).indices
-                chosen = slots[indices].masked_fill(~scores[indices].isfinite(), -1)
-                selected[row, :count] = chosen
+            sel_tile, pub_tile = self.dsv4_indexer_select_topk(
+                tile_scores,
+                tile_slots,
+                lengths_all[r0:r1],
+                self.dsv4_topk,
+                candidates[r0:r1] if candidates is not None else None,
+                indexer.candidate_block_size,
+                indexer.candidate_topk_blocks if indexer.is_candidate_source else 0,
+            )
+            selected[r0:r1] = sel_tile
+            if published is not None:
+                published[r0:r1] = pub_tile
             r0 = r1
 
         meta["selected"][ratio] = selected
-        if indexer.is_candidate_source:
+        if published is not None:
             meta["candidates"] = published
 
     def _forward_dsv4_attention(

@@ -920,5 +920,46 @@ class TestDeepseekV4MHC:
             torch.testing.assert_close(comb, comb_ref, atol=1e-5, rtol=1e-5)
 
 
+
+    def test_indexer_select_topk_cpu(self):
+        from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+            candidate_block_mask,
+            select_candidate_block_ids,
+        )
+
+        torch.manual_seed(0)
+        T, L, bs, topk_blocks, topk = 32, 200, 8, 12, 32
+        scores = torch.randn(T, L, dtype=torch.float32)
+        slots = torch.randperm(L * 2, dtype=torch.long)[:L] + 10
+        lengths = torch.randint(1, L + 1, (T,), dtype=torch.long)
+
+        sel_src, pub_src = torch.ops.sgl_kernel.indexer_select_topk_cpu(
+            scores, slots, lengths, topk, None, bs, topk_blocks
+        )
+        sel_cons, _ = torch.ops.sgl_kernel.indexer_select_topk_cpu(
+            scores, slots, lengths, topk, pub_src, bs, 0
+        )
+        for r in range(T):
+            ln = int(lengths[r])
+            sc = scores[r, :ln]
+            ref_pub = select_candidate_block_ids(
+                sc.unsqueeze(0), ln, topk_blocks=topk_blocks, block_size=bs
+            ).select(0, 0)
+            assert set(pub_src[r][pub_src[r] >= 0].tolist()) == set(
+                ref_pub[ref_pub >= 0].tolist()
+            )
+            cnt = min(topk, ln)
+            ref_sel = slots[sc.topk(cnt, sorted=False).indices]
+            assert set(sel_src[r][sel_src[r] >= 0].tolist()) == set(ref_sel.tolist())
+
+            allowed = candidate_block_mask(pub_src[r], width=ln, block_size=bs)
+            sc_m = sc.masked_fill(~allowed, -torch.inf)
+            ref_idx = sc_m.topk(cnt, sorted=False).indices
+            ref_chosen = slots[ref_idx].masked_fill(~sc_m[ref_idx].isfinite(), -1)
+            assert set(sel_cons[r][sel_cons[r] >= 0].tolist()) == set(
+                ref_chosen[ref_chosen >= 0].tolist()
+            )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
