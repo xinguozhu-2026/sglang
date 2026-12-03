@@ -455,6 +455,11 @@ void fused_experts_kernel_impl(
         for (int64_t m = 0; m < m_size; ++m) {
           gelu_and_mul_stub(ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N);
         }
+      } else if (act_func == CPUActMethod::silu_and_mul_clamp) {
+        for (int64_t m = 0; m < m_size; ++m) {
+          silu_and_mul_clamp_stub(
+              ic1 + (offset + m) * N + nb * BLOCK_N, C0 + m * BLOCK_N, C1 + m * BLOCK_N, BLOCK_N, limit);
+        }
       } else if (act_func == CPUActMethod::swiglu) {
         for (int64_t m = 0; m < m_size; ++m) {
           scalar_t* __restrict__ ic1_row = ic1 + (offset + m) * N;
@@ -795,7 +800,7 @@ at::Tensor fused_experts_cpu(
     const std::optional<double>& limit,
     bool is_vnni,
     const std::optional<std::string>& activation) {
-  const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value() && limit.has_value());
+  const CPUActMethod act_func = act_method_from_string(activation, alpha.has_value(), limit.has_value());
   // The int8 kernel only supports SiLU; int4 supports SiLU and GELU.
   TORCH_CHECK(
       !(moe_comp_method == CPUQuantMethod::INT8_W8A8) || act_func == CPUActMethod::silu_and_mul,
@@ -804,9 +809,6 @@ at::Tensor fused_experts_cpu(
       moe_comp_method != CPUQuantMethod::INT4_W4A8 || act_func == CPUActMethod::silu_and_mul ||
           act_func == CPUActMethod::gelu_and_mul,
       "fused_experts_cpu: INT4_W4A8 supports activation='silu' or 'gelu'");
-  TORCH_CHECK(
-      act_func != CPUActMethod::silu_clamped || (limit.has_value() && limit.value() > 0),
-      "silu_clamped requires a positive limit");
 
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);

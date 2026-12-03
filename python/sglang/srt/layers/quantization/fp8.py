@@ -3741,13 +3741,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 None,  # w1 bias
                 None,  # w3 bias
                 None,  # alpha
-                moe_runner_config.swiglu_limit,
+                moe_runner_config.swiglu_limit,  # limit
                 True,  # is_vnni
-                (
-                    "silu_clamped"
-                    if self.is_fp4_expert and (moe_runner_config.swiglu_limit or 0) > 0
-                    else moe_runner_config.activation
-                ),
+                moe_runner_config.activation,  # activation
             )
             return StandardCombineInput(hidden_states=output)
 

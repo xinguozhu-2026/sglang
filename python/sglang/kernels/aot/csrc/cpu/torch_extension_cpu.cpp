@@ -22,7 +22,7 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
-void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double limit);
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
@@ -803,7 +803,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
-  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float limit) -> ()");
+  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float swiglu_limit) -> ()");
   m.impl("silu_and_mul_clamp_cpu", torch::kCPU, &silu_and_mul_clamp_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);

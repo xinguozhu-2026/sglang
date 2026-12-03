@@ -144,32 +144,6 @@ inline void silu_and_mul_stub(
 }
 
 template <typename scalar_t, typename input_t>
-inline void silu_clamped_and_mul_stub(
-    scalar_t* __restrict__ out,
-    const input_t* __restrict__ gate,
-    const input_t* __restrict__ up,
-    int64_t size,
-    float limit) {
-  using bVec = at::vec::Vectorized<scalar_t>;
-  using fVec = at::vec::Vectorized<float>;
-  const fVec hi(limit), lo(-limit);
-  int64_t d = 0;
-#pragma GCC unroll 4
-  for (; d + bVec::size() <= size; d += bVec::size()) {
-    auto [g0, g1] = load_float_vec2(gate + d);
-    auto [u0, u1] = load_float_vec2(up + d);
-    g0 = fast_silu(at::vec::minimum(g0, hi)) * at::vec::clamp(u0, lo, hi);
-    g1 = fast_silu(at::vec::minimum(g1, hi)) * at::vec::clamp(u1, lo, hi);
-    convert_from_float_ext<scalar_t>(g0, g1).store(out + d);
-  }
-  for (; d < size; ++d) {
-    const float g = std::min(static_cast<float>(gate[d]), limit);
-    const float u = std::clamp(static_cast<float>(up[d]), -limit, limit);
-    out[d] = static_cast<scalar_t>((g / (1.f + std::exp(-g))) * u);
-  }
-}
-
-template <typename scalar_t, typename input_t>
 inline void gelu_and_mul_stub(
     scalar_t* __restrict__ out, const input_t* __restrict__ input, const input_t* __restrict__ input2, int64_t size) {
   static_assert(
@@ -186,6 +160,42 @@ inline void gelu_and_mul_stub(
     x1 = fast_gelu(x1) * y1;
     bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
     out_vec.store(out + d);
+  }
+}
+
+template <typename scalar_t, typename input_t>
+inline void silu_and_mul_clamp_stub(
+    scalar_t* __restrict__ out,
+    const input_t* __restrict__ input,
+    const input_t* __restrict__ input2,
+    int64_t size,
+    const float swiglu_limit) {
+  static_assert(
+      std::is_same_v<input_t, float> || std::is_same_v<input_t, scalar_t>,
+      "silu_and_mul_clamp_stub only supports input_t == float or input_t == scalar_t");
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  const fVec limit_v = fVec(swiglu_limit);
+  const fVec nlimit_v = fVec(-swiglu_limit);
+
+  int64_t d = 0;
+#pragma GCC unroll 4
+  for (; d <= size - bVec::size(); d += bVec::size()) {
+    auto [x0, x1] = load_float_vec2(input + d);
+    auto [y0, y1] = load_float_vec2(input2 + d);
+    x0 = at::vec::minimum(x0, limit_v);
+    x1 = at::vec::minimum(x1, limit_v);
+    y0 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, y0));
+    y1 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, y1));
+    x0 = fast_silu(x0) * y0;
+    x1 = fast_silu(x1) * y1;
+    bVec out_vec = convert_from_float_ext<scalar_t>(x0, x1);
+    out_vec.store(out + d);
+  }
+  for (; d < size; ++d) {
+    float x_val = std::min(static_cast<float>(input[d]), swiglu_limit);
+    float y_val = std::clamp(static_cast<float>(input2[d]), -swiglu_limit, swiglu_limit);
+    out[d] = static_cast<scalar_t>((x_val / (1.f + std::exp(-x_val))) * y_val);
   }
 }
 

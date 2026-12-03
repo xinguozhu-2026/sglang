@@ -61,9 +61,10 @@ def silu_and_mul_clamp(
     swiglu_limit: float,
 ) -> None:
     if _is_cpu:
+        import sgl_kernel  # noqa: F401
+
         torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(input, output, float(swiglu_limit))
-        return
-    if _is_xpu:
+    elif _is_xpu:
         from sgl_kernel import silu_and_mul_clamp
 
         silu_and_mul_clamp(input, output, float(swiglu_limit))

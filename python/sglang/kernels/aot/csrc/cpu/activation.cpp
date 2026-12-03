@@ -109,6 +109,45 @@ void fused_sigmoid_mul_kernel_impl(
   });
 }
 
+template <typename scalar_t>
+void silu_and_mul_clamp_kernel_impl(
+    scalar_t* __restrict__ output, const scalar_t* __restrict__ input, int64_t num_tokens, int64_t dim, float limit) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+
+  constexpr int64_t kVecSize = bVec::size();
+  const fVec limit_v = fVec(limit);
+  const fVec nlimit_v = fVec(-limit);
+
+  at::parallel_for(0, num_tokens, 0, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      const scalar_t* __restrict__ gate_ptr = input + i * 2 * dim;
+      const scalar_t* __restrict__ up_ptr = gate_ptr + dim;
+      scalar_t* __restrict__ row_out_ptr = output + i * dim;
+
+      int64_t j = 0;
+#pragma GCC unroll 4
+      for (; j <= dim - kVecSize; j += kVecSize) {
+        auto [g0, g1] = load_float_vec2(gate_ptr + j);
+        auto [u0, u1] = load_float_vec2(up_ptr + j);
+        g0 = at::vec::minimum(g0, limit_v);
+        g1 = at::vec::minimum(g1, limit_v);
+        u0 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, u0));
+        u1 = at::vec::minimum(limit_v, at::vec::maximum(nlimit_v, u1));
+        g0 = fast_silu(g0) * u0;
+        g1 = fast_silu(g1) * u1;
+        convert_from_float_ext<scalar_t>(g0, g1).store(row_out_ptr + j);
+      }
+#pragma GCC unroll 4
+      for (; j < dim; ++j) {
+        float g_val = std::min(static_cast<float>(gate_ptr[j]), limit);
+        float u_val = std::clamp(static_cast<float>(up_ptr[j]), -limit, limit);
+        row_out_ptr[j] = static_cast<scalar_t>((g_val / (1.f + std::exp(-g_val))) * u_val);
+      }
+    }
+  });
+}
+
 }  // anonymous namespace
 
 // input   : {num_tokens, 2 * d}
@@ -132,32 +171,6 @@ at::Tensor silu_and_mul_cpu(at::Tensor& input) {
         [](Vec x) { return fast_silu(x); });
   });
   return out;
-}
-
-// silu(min(x_gate, L)) * clamp(x_up, -L, L), same with cuda implementation
-// input   : {num_tokens, 2 * d}
-// output  : {num_tokens, d}
-void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double limit) {
-  CHECK_INPUT(input);
-  CHECK_INPUT(output);
-  CHECK_DIM(2, input);
-  CHECK_DIM(2, output);
-  TORCH_CHECK(input.size(-1) == 2 * output.size(-1), "Invalid dimension");
-
-  int64_t d = output.size(-1);
-  int64_t num_tokens = output.numel() / d;
-
-  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul_clamp_cpu", [&] {
-    using Vec = at::vec::Vectorized<float>;
-    act_and_mul_kernel_impl<true>(
-        output.data_ptr<scalar_t>(),
-        input.const_data_ptr<scalar_t>(),
-        num_tokens,
-        d,
-        [](float x) { return x / (1.f + std::exp(-x)); },
-        [](Vec x) { return fast_silu(x); },
-        static_cast<float>(limit));
-  });
 }
 
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input) {
@@ -247,5 +260,26 @@ void fused_sigmoid_mul_cpu(at::Tensor& input, const at::Tensor& gate) {
         head_dim,
         g_strideT,
         g_strideH);
+  });
+}
+
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit) {
+  CHECK_CONTIGUOUS(input);
+  CHECK_CONTIGUOUS(output);
+  CHECK_EQ(input.scalar_type(), output.scalar_type());
+  TORCH_CHECK(input.ndimension() >= 1, "input must have at least 1 dimension");
+  TORCH_CHECK(input.size(-1) % 2 == 0, "input last dim must be even");
+
+  auto expected_sizes = input.sizes().vec();
+  int64_t d = expected_sizes.back() / 2;
+  expected_sizes.back() = d;
+  TORCH_CHECK(output.sizes() == expected_sizes, "output shape must match input shape with halved last dim");
+
+  int64_t num_tokens = input.numel() / input.size(-1);
+  const float limit = static_cast<float>(swiglu_limit);
+
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(input.scalar_type(), "silu_and_mul_clamp", [&] {
+    silu_and_mul_clamp_kernel_impl<scalar_t>(
+        output.data_ptr<scalar_t>(), input.data_ptr<scalar_t>(), num_tokens, d, limit);
   });
 }
