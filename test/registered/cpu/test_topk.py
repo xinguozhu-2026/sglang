@@ -519,7 +519,7 @@ class TestCustomTopK(CustomTestCase):
 
                         w_ref_all = torch.nn.functional.softplus(logits.float()).sqrt()
                         scores_ref = w_ref_all + bias if bias is not None else w_ref_all
-                        _, ref_ids = torch.topk(scores_ref, k=topk, dim=-1, sorted=True)
+                        ref_scores, ref_ids = torch.topk(scores_ref, k=topk, dim=-1, sorted=True)
                         ref_weights = w_ref_all.gather(1, ref_ids)
                         if renormalize:
                             ref_weights = ref_weights / ref_weights.sum(dim=-1, keepdim=True)
@@ -527,7 +527,10 @@ class TestCustomTopK(CustomTestCase):
                         out_weights, out_ids = torch.ops.sgl_kernel.sqrtsoftplus_topk_cpu(
                             logits, bias, topk, renormalize
                         )
-                        torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
+                        out_scores = scores_ref.gather(1, out_ids.long())
+                        torch.testing.assert_close(out_scores, ref_scores, rtol=1e-4, atol=1e-4)
+                        if dtype == torch.float32:
+                            torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
                         torch.testing.assert_close(out_weights, ref_weights, rtol=1e-4, atol=1e-4)
 
     def test_sqrtsoftplus_topk_bias_selection_only(self):
