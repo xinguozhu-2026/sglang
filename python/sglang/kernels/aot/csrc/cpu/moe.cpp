@@ -804,6 +804,9 @@ at::Tensor fused_experts_cpu(
       moe_comp_method != CPUQuantMethod::INT4_W4A8 || act_func == CPUActMethod::silu_and_mul ||
           act_func == CPUActMethod::gelu_and_mul,
       "fused_experts_cpu: INT4_W4A8 supports activation='silu' or 'gelu'");
+  TORCH_CHECK(
+      act_func != CPUActMethod::silu_clamped || (limit.has_value() && limit.value() > 0),
+      "silu_clamped requires a positive limit");
 
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
@@ -930,7 +933,11 @@ at::Tensor fused_experts_cpu(
     buffer_size_nbytes += std::max(M * K, M * topk * N) + M * topk * sizeof(float);
   }
   if (moe_comp_method == CPUQuantMethod::FP8_W8A16 || moe_comp_method == CPUQuantMethod::MXFP4) {
-    buffer_size_nbytes += M * topk * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
+    buffer_size_nbytes += M * topk * 2 * N * 2;
+    const int64_t avg_M = std::max<int64_t>(1, M * topk / E);
+    if (can_use_brgemm<at::Float8_e4m3fn>(avg_M)) {
+      buffer_size_nbytes += num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_N * std::max(K, N) * 2;
+    }
   }
   if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
     const int64_t cache_size_per_thread = std::max(
@@ -1157,12 +1164,18 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni) {
+    bool is_vnni,
+    const std::optional<double> swiglu_limit) {
   auto packed_w1 = is_vnni ? w1 : convert_weight_packed(w1);
   auto packed_w2 = is_vnni ? w2 : convert_weight_packed(w2);
 
   constexpr int64_t BLOCK_M = block_size_m();
   constexpr int64_t BLOCK_N = block_size_n();
+
+  const float swiglu_limit_value = swiglu_limit.has_value() ? static_cast<float>(swiglu_limit.value()) : 0.0f;
+  TORCH_CHECK(
+      swiglu_limit_value <= 0.0f || use_fp8_w8a16,
+      "shared_expert_cpu: swiglu_limit is currently supported only when use_fp8_w8a16 is true.");
 
   double routed_scaling_factor_value = 0;
   if (routed_scaling_factor.has_value()) {
@@ -1223,7 +1236,10 @@ at::Tensor shared_expert_cpu(
     buffer_size_nbytes += std::max(M * K, M * N) + M * sizeof(float);
   }
   if (use_fp8_w8a16) {
-    buffer_size_nbytes += M * 2 * N * 2 + num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_M * std::max(K, N) * 2;
+    buffer_size_nbytes += M * 2 * N * 2;
+    if (can_use_brgemm<at::Float8_e4m3fn>(M)) {
+      buffer_size_nbytes += num_threads * MAX_CACHE_BLOCK_SIZE * BLOCK_M * std::max(K, N) * 2;
+    }
   }
 
   auto buffer = at::empty({buffer_size_nbytes}, hidden_states.options().dtype(at::kChar));
@@ -1276,6 +1292,7 @@ at::Tensor shared_expert_cpu(
           block_size_K,
           conditional_data_ptr<scalar_t>(fused_experts_out),
           routed_scaling_factor_value,
+          swiglu_limit_value,
           M,
           N,
           K);

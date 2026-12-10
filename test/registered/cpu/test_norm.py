@@ -5,6 +5,7 @@ import pytest
 import sgl_kernel  # noqa: F401
 import torch
 
+from sglang.kernels.ops.layernorm.mhc import hc_split_sinkhorn, mhc_combine
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.cpu_test_utils import make_non_contiguous, precision
 
@@ -783,6 +784,333 @@ class TestFusedQKNorm:
         atol = rtol = precision[dtype]
         torch.testing.assert_close(q, ref_q, atol=atol, rtol=rtol)
         torch.testing.assert_close(k, ref_k, atol=atol, rtol=rtol)
+
+
+class TestDeepseekV4MHC:
+    def test_cpu_rope_round_trip_preserves_strided_storage(self):
+        """RoPE updates only selected heads, including non-vector-aligned tails."""
+        generator = torch.Generator().manual_seed(31)
+        storage = torch.randn(3, 4, 70, generator=generator)
+        original = storage.clone()
+        view = storage[:, ::2]
+        freqs = torch.polar(torch.ones(8, 3), torch.randn(8, 3, generator=generator))
+        positions = torch.tensor([0, 3, 7])
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(
+            view, None, freqs, positions, None, False
+        )
+        torch.testing.assert_close(storage[:, 1::2], original[:, 1::2])
+        torch.testing.assert_close(view[..., :-6], original[:, ::2, :-6])
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(
+            view, None, freqs, positions, None, True
+        )
+        torch.testing.assert_close(storage, original)
+        with pytest.raises(RuntimeError, match="position out of range"):
+            torch.ops.sgl_kernel.rmsnorm_rope_cpu(
+                view, None, freqs, torch.tensor([0, 3, 8]), None, False
+            )
+
+    def test_cpu_load_skips_gpu_mhc_prewarm(self):
+        """CPU loading must not enter GPU-only JIT prewarm."""
+        from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
+
+        model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
+        torch.nn.Module.__init__(model)
+        model._mhc_prewarmed_at_load = False
+        model._prewarm_mhc_kernels()
+        assert model._mhc_prewarmed_at_load
+
+    def test_mhc_orientation_and_float_accumulation(self):
+        """Post-mix consumes input streams by columns, not by rows."""
+        generator = torch.Generator().manual_seed(7)
+        mixes = torch.randn(3, 1, 24, generator=generator)
+        pre, post, comb = hc_split_sinkhorn(
+            mixes, torch.tensor([0.3, 0.7, 0.9]), torch.zeros(24)
+        )
+        torch.testing.assert_close(pre, (mixes[..., :4] * 0.3).sigmoid() + 1e-6)
+        torch.testing.assert_close(post, (mixes[..., 4:8] * 0.7).sigmoid() * 2)
+        expected_comb = (mixes[..., 8:].view(3, 1, 4, 4) * 0.9).softmax(-1) + 1e-6
+        expected_comb = expected_comb / (expected_comb.sum(-2, keepdim=True) + 1e-6)
+        for _ in range(19):
+            expected_comb = expected_comb / (expected_comb.sum(-1, keepdim=True) + 1e-6)
+            expected_comb = expected_comb / (expected_comb.sum(-2, keepdim=True) + 1e-6)
+        torch.testing.assert_close(comb, expected_comb)
+        torch.testing.assert_close(comb.sum(-2), torch.ones(3, 1, 4), atol=2e-6, rtol=0)
+        torch.testing.assert_close(comb.sum(-1), torch.ones(3, 1, 4), atol=2e-6, rtol=0)
+        residual = torch.randn(3, 4, 128, generator=generator).bfloat16()
+        x = mhc_combine(residual.flatten(1), pre[:, 0], 4, torch.bfloat16)
+        torch.testing.assert_close(
+            x, (residual.float() * pre[:, 0, :, None]).sum(1).bfloat16()
+        )
+        actual = torch.ops.sgl_kernel.mhc_post_cpu(
+            x, residual, post[:, 0].contiguous(), comb[:, 0].contiguous()
+        )
+        expected = (
+            torch.bmm(comb[:, 0].transpose(1, 2), residual.float())
+            + post[:, 0, :, None] * x.float()[:, None]
+        ).bfloat16()
+        torch.testing.assert_close(actual, expected)
+
+    def test_csa2_sparse_attention_avx512_bf16_and_fp4_indexer(self):
+        """Verify Xeon AVX512-BF16 CSA2 kernel (D=512, multi-tile H=24) and FP4 indexer pack/dequant."""
+        generator = torch.Generator().manual_seed(42)
+        t, h, d = 4, 24, 512
+        q = torch.randn(t, h, d, generator=generator, dtype=torch.bfloat16)
+        swa_cache = torch.randn(32, d, generator=generator, dtype=torch.bfloat16)
+        extra_cache = torch.randn(24, d, generator=generator, dtype=torch.bfloat16)
+        swa_slots = torch.tensor(
+            ((1, 2, 5, -1), (3, 7, 8, 9), (4, -1, -1, -1), (-1, -1, -1, -1)),
+            dtype=torch.long,
+        )
+        extra_slots = torch.tensor(
+            ((0, 6, 11), (2, -1, 15), (-1, -1, -1), (-1, -1, -1)),
+            dtype=torch.long,
+        )
+        attn_sink = torch.randn(h, generator=generator, dtype=torch.float32)
+        scale = d**-0.5
+
+        actual = torch.ops.sgl_kernel.sparse_attention_cpu(
+            q, swa_cache, extra_cache, swa_slots, extra_slots, attn_sink, scale
+        )
+        expected = torch.zeros_like(q, dtype=torch.float32)
+        for row in range(t):
+            s_valid = swa_slots.select(0, row)[swa_slots.select(0, row) >= 0]
+            e_valid = extra_slots.select(0, row)[extra_slots.select(0, row) >= 0]
+            kv_cat = torch.cat(
+                (swa_cache[s_valid], extra_cache[e_valid]), dim=0
+            ).float()
+            logits = (q.select(0, row).float() @ kv_cat.t()) * scale
+            logits_with_sink = torch.cat((logits, attn_sink[:, None]), dim=-1)
+            probs = logits_with_sink.softmax(dim=-1)[:, :-1]
+            expected[row] = probs @ kv_cat
+        torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+        page_size = 64
+        cache = torch.zeros((2, page_size * 68), dtype=torch.uint8)
+        raw_k = torch.tensor((0.0, 0.5, -1.5, 6.0), dtype=torch.bfloat16).repeat(3, 32)
+        locs = torch.tensor((1, 65, -1), dtype=torch.int64)
+        torch.ops.sgl_kernel.store_fp4_index_k_cpu(raw_k, cache, locs, page_size)
+        restored = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(
+            cache, torch.tensor((1, 65), dtype=torch.int64), page_size
+        )
+        torch.testing.assert_close(restored, raw_k[:2], atol=0, rtol=0)
+
+    @pytest.mark.parametrize("interleaved", [False, True])
+    def test_v41_paged_kv_quant_parity_and_amx_sparse_attention(self, interleaved):
+        """Verify bit-exact CUDA parity for V41 MXFP8 / V41_FP4 KV stores and AMX Split-KV attention."""
+        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+        from sglang.test.kernels.deepseek_v4.dsv41_kv_quant_reference import (
+            dequantize_k_cache_v41,
+            dequantize_k_cache_v41_fp4,
+            interleave_pages,
+            quantize_k_cache_v41,
+            quantize_k_cache_v41_fp4,
+        )
+
+        gen = torch.Generator().manual_seed(123)
+        num_pages, page_size, d = 3, 64, 512
+        n_tok = num_pages * page_size
+        raw = (torch.randn(n_tok, d, generator=gen) * 2.5).bfloat16()
+        locs = torch.arange(n_tok, dtype=torch.int64)
+
+        # 1. MXFP8 (V41 / V41_NEW) bit-exact check vs CUDA oracle
+        swa_layout = KVLayout.V41_NEW if interleaved else KVLayout.V41
+        swa_cache = torch.zeros((num_pages, swa_layout.page_bytes(page_size)), dtype=torch.uint8)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            raw, swa_cache, locs, page_size, swa_layout.layout_id, None
+        )
+        ref_swa = quantize_k_cache_v41(raw.view(num_pages, page_size, d), swa_layout.page_bytes(page_size))
+        if interleaved:
+            ref_swa = interleave_pages(ref_swa, page_size, 512, 16)
+        torch.testing.assert_close(swa_cache, ref_swa, atol=0, rtol=0)
+
+        # 2. FP4 (V41_FP4 / V41_FP4_NEW) bit-exact check vs CUDA oracle
+        fp4_layout = KVLayout.V41_FP4_NEW if interleaved else KVLayout.V41_FP4
+        fp4_cache = torch.zeros((num_pages, fp4_layout.page_bytes(page_size)), dtype=torch.uint8)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            raw, fp4_cache, locs, page_size, fp4_layout.layout_id, None
+        )
+        ref_fp4 = quantize_k_cache_v41_fp4(raw.view(num_pages, page_size, d), fp4_layout.page_bytes(page_size))
+        if interleaved:
+            ref_fp4 = interleave_pages(ref_fp4, page_size, 256, 32)
+        torch.testing.assert_close(fp4_cache, ref_fp4, atol=0, rtol=0)
+
+        # 3. Fused rmsnorm + rope + store (with query rope)
+        kv_in = torch.randn(5, d, generator=gen, dtype=torch.bfloat16)
+        kv_w = torch.randn(d, generator=gen, dtype=torch.bfloat16)
+        freqs = torch.polar(torch.ones(16, 32), torch.randn(16, 32, generator=gen))
+        positions = torch.tensor([0, 3, 5, 11, 15], dtype=torch.int64)
+        out_loc = torch.tensor([1, 2, -1, 65, 130], dtype=torch.int64)
+        q_in = torch.randn(5, 12, d, generator=gen, dtype=torch.bfloat16)
+        q_ref = q_in.clone()
+        fused_cache = torch.zeros_like(swa_cache)
+        torch.ops.sgl_kernel.rmsnorm_rope_store_kv_cpu(
+            kv_in, kv_w, 1e-6, torch.view_as_real(freqs).flatten(-2).contiguous(),
+            positions, out_loc, fused_cache, page_size, swa_layout.layout_id, q_in,
+        )
+        torch.ops.sgl_kernel.apply_rotary_emb_cpu(
+            q_ref[..., -64:], None, torch.view_as_real(freqs).flatten(-2).contiguous(), positions, False
+        )
+        torch.testing.assert_close(q_in, q_ref, atol=1e-2, rtol=1e-2)
+        kv_ref = kv_in.float().clone()
+        torch.ops.sgl_kernel.rmsnorm_rope_cpu(kv_ref, kv_w, freqs, positions, 1e-6, False)
+        ref_fused = torch.zeros_like(swa_cache)
+        torch.ops.sgl_kernel.store_paged_kv_cpu(
+            kv_ref, ref_fused, out_loc, page_size, swa_layout.layout_id, None
+        )
+        torch.testing.assert_close(fused_cache, ref_fused, atol=0, rtol=0)
+
+        # 4. Quantized AMX + Split-KV sparse attention (T=1 decode & T=5 prefill, H=12, W=96, K_sp=160)
+        swa_deq = dequantize_k_cache_v41(
+            quantize_k_cache_v41(raw.view(num_pages, page_size, d)), page_size
+        ).view(-1, d).float()
+        fp4_deq = dequantize_k_cache_v41_fp4(
+            quantize_k_cache_v41_fp4(raw.view(num_pages, page_size, d)), page_size
+        ).view(-1, d).float()
+
+        for t in (1, 5):
+            h = 12
+            q_t = torch.randn(t, h, d, generator=gen, dtype=torch.bfloat16) * 0.5
+            swa_s = torch.randint(0, n_tok, (t, 96), generator=gen, dtype=torch.long)
+            swa_s[:, -5:] = -1
+            ext_s = torch.randint(0, n_tok, (t, 160), generator=gen, dtype=torch.long)
+            ext_s[:, -7:] = -1
+            sink = torch.randn(h, generator=gen, dtype=torch.float32)
+            scale = d**-0.5
+            actual = torch.ops.sgl_kernel.sparse_attention_cpu(
+                q_t,
+                swa_cache,
+                fp4_cache,
+                swa_s,
+                ext_s,
+                sink,
+                scale,
+                page_size,
+                swa_layout.layout_id,
+                page_size,
+                fp4_layout.layout_id,
+            )
+            expected = torch.zeros_like(q_t, dtype=torch.float32)
+            for row in range(t):
+                sv = swa_s[row][swa_s[row] >= 0]
+                ev = ext_s[row][ext_s[row] >= 0]
+                kv_cat = torch.cat((swa_deq[sv], fp4_deq[ev]), dim=0)
+                logits = (q_t[row].float() @ kv_cat.t()) * scale
+                probs = torch.cat((logits, sink[:, None]), dim=-1).softmax(dim=-1)[:, :-1]
+                expected[row] = probs @ kv_cat
+            torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+    def test_fp4_indexer_logits_amx_and_rope_fake_quant_fp4(self):
+        """Verify fused AMX MXFP4 indexer logits (68B/tok) and AVX512 rope_fake_quant_fp4."""
+        from sglang.kernels.ops.quantization.fp4_fake_quant import (
+            fake_quant_compressed_kv,
+            fake_quant_fp4,
+        )
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import rope_tail
+
+        gen = torch.Generator().manual_seed(99)
+        page_size = 64
+        num_pages = 10
+        n_keys = 517
+        cache = torch.zeros((num_pages, page_size * 68), dtype=torch.uint8)
+        raw_k = torch.randn(n_keys, 128, generator=gen, dtype=torch.bfloat16)
+        locs = torch.arange(1, n_keys + 1, dtype=torch.int64)
+        torch.ops.sgl_kernel.store_fp4_index_k_cpu(raw_k, cache, locs, page_size)
+        deq_k = torch.ops.sgl_kernel.gather_dequant_fp4_index_k_cpu(cache, locs, page_size)
+
+        for t in (1, 19):
+            q = torch.randn(t, 32, 128, generator=gen, dtype=torch.bfloat16) * 0.5
+            w = torch.randn(t, 32, generator=gen, dtype=torch.bfloat16)
+            actual = torch.ops.sgl_kernel.fp4_indexer_logits_cpu(
+                q, w, cache, locs, page_size
+            )
+            dots = torch.einsum("bhd,nd->bhn", q.float(), deq_k.float())
+            expected = (dots.relu() * w.float().unsqueeze(-1)).sum(dim=1)
+            torch.testing.assert_close(actual, expected, atol=2e-1, rtol=2e-2)
+
+        # Verify rope_fake_quant_fp4_cpu for both indexer (per-32 UE8M0) and compressed KV (per-16 E4M3)
+        freqs = torch.polar(torch.ones(16, 32), torch.randn(16, 32, generator=gen))
+        positions = torch.tensor([0, 4, 9, 15], dtype=torch.int64)
+        x_q = torch.randn(4, 32, 128, generator=gen, dtype=torch.bfloat16)
+        actual_q = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(
+            x_q, freqs, 64, False, positions
+        )
+        expected_q = fake_quant_fp4(rope_tail(x_q, freqs[positions], 64))
+        torch.testing.assert_close(actual_q, expected_q, atol=0, rtol=0)
+
+        x_c = torch.randn(4, 512, generator=gen, dtype=torch.bfloat16)
+        actual_c = torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(
+            x_c, freqs[positions], 64, True, None
+        )
+        expected_c = fake_quant_compressed_kv(rope_tail(x_c, freqs[positions], 64))
+        torch.testing.assert_close(actual_c, expected_c, atol=0, rtol=0)
+
+
+
+    def test_hc_mix_stats_sinkhorn_cpu(self):
+        from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn
+
+        torch.manual_seed(0)
+        K, H = 4, 256
+        D = K * H
+        mix_hc = 2 * K + K * K
+        fn = torch.randn(mix_hc, D, dtype=torch.float32) * 0.05
+        scale = torch.tensor([0.1, 0.2, 0.3], dtype=torch.float32)
+        base = torch.randn(mix_hc, dtype=torch.float32) * 0.1
+        for M in [1, 3, 5, 17]:
+            x = torch.randn(M, D, dtype=torch.bfloat16)
+            xf = x.float()
+            rsqrt = torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-20)
+            mixes = torch.nn.functional.linear(xf, fn) * rsqrt
+            pre_ref, post_ref, comb_ref = torch.ops.sgl_kernel.hc_split_sinkhorn_cpu(
+                mixes, scale, base, K, 20, 1e-6
+            )
+            pre, post, comb = hc_mix_stats_sinkhorn(
+                x, fn, scale, base, K, 20, 1e-20, 1e-6
+            )
+            torch.testing.assert_close(pre, pre_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(post, post_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(comb, comb_ref, atol=1e-5, rtol=1e-5)
+
+
+
+    def test_indexer_select_topk_cpu(self):
+        from sglang.kernels.ops.attention.dsv4.candidate_blocks import (
+            candidate_block_mask,
+            select_candidate_block_ids,
+        )
+
+        torch.manual_seed(0)
+        T, L, bs, topk_blocks, topk = 32, 200, 8, 12, 32
+        scores = torch.randn(T, L, dtype=torch.float32)
+        slots = torch.randperm(L * 2, dtype=torch.long)[:L] + 10
+        lengths = torch.randint(1, L + 1, (T,), dtype=torch.long)
+
+        sel_src, pub_src = torch.ops.sgl_kernel.indexer_select_topk_cpu(
+            scores, slots, lengths, topk, None, bs, topk_blocks
+        )
+        sel_cons, _ = torch.ops.sgl_kernel.indexer_select_topk_cpu(
+            scores, slots, lengths, topk, pub_src, bs, 0
+        )
+        for r in range(T):
+            ln = int(lengths[r])
+            sc = scores[r, :ln]
+            ref_pub = select_candidate_block_ids(
+                sc.unsqueeze(0), ln, topk_blocks=topk_blocks, block_size=bs
+            ).select(0, 0)
+            assert set(pub_src[r][pub_src[r] >= 0].tolist()) == set(
+                ref_pub[ref_pub >= 0].tolist()
+            )
+            cnt = min(topk, ln)
+            ref_sel = slots[sc.topk(cnt, sorted=False).indices]
+            assert set(sel_src[r][sel_src[r] >= 0].tolist()) == set(ref_sel.tolist())
+
+            allowed = candidate_block_mask(pub_src[r], width=ln, block_size=bs)
+            sc_m = sc.masked_fill(~allowed, -torch.inf)
+            ref_idx = sc_m.topk(cnt, sorted=False).indices
+            ref_chosen = slots[ref_idx].masked_fill(~sc_m[ref_idx].isfinite(), -1)
+            assert set(sel_cons[r][sel_cons[r] >= 0].tolist()) == set(
+                ref_chosen[ref_chosen >= 0].tolist()
+            )
 
 
 if __name__ == "__main__":

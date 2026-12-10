@@ -53,7 +53,7 @@ from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.srt.runtime_context import get_exec, get_platform, get_spec
-from sglang.srt.utils import ceil_div, is_gfx95_supported, is_hip
+from sglang.srt.utils import ceil_div, is_cpu, is_gfx95_supported, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +232,13 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
             "trtllm uses uniform FP8 pools, not the packed V4.1 KV layouts"
         )
         return KVLayout.V4, None
+    if is_cpu():
+        # CPU uses CUDA-aligned V4.1 layouts: interleaved MXFP8 (528 B/tok) for window KV
+        # and interleaved FP4 (288 B/tok, E2M1 + per-16 E4M3 scales) for ratio-1/2 compressed KV.
+        return (
+            (KVLayout.V41 if mode == "v41" else KVLayout.V41_NEW),
+            None if option == "auto" else option,
+        )
     if mode == "v4":
         return KVLayout.V4, None if option == "auto" else option
     assert mode in ("v41", "v41_new", "auto"), f"unknown SGLANG_DSV4_KV_LAYOUT={mode!r}"
@@ -773,6 +780,14 @@ class DeepSeekV4IndexerPool(KVCache):
         loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        if not cache_k.is_cuda:
+            torch.ops.sgl_kernel.store_fp4_index_k_cpu(
+                cache_k,
+                self.index_k_with_scale_buffer[layer_id - self.start_layer],
+                loc,
+                self.page_size,
+            )
+            return
         if self.uses_aiter_fp4_layout:
             # the FlyDSL kernels read the fp4 payload and the packed ue8m0 scales
             # from two buffers

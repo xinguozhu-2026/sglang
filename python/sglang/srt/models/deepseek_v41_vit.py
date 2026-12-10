@@ -12,6 +12,11 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.layers.vocab_parallel_embedding import pad_vocab_size
+from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.utils import is_cpu
+
+_is_cpu = is_cpu()
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -52,12 +57,23 @@ def apply_vision_rotary(q, k, position_embeddings, x_shape):
 
 class Attention(VisionAttention):
     def __init__(self, args):
+        use_data_parallel = False
+        num_dummy_heads = 0
+        if _is_cpu:
+            use_data_parallel = get_mm().mm_enable_dp_encoder
+            if not use_data_parallel:
+                tp_size = get_parallel().attn_tp_size
+                num_dummy_heads = (
+                    pad_vocab_size(args.vision_n_heads, tp_size) - args.vision_n_heads
+                )
         super().__init__(
             embed_dim=args.vision_dim,
             num_heads=args.vision_n_heads,
             projection_size=args.vision_dim,
             use_qkv_parallel=True,
-            use_data_parallel=True,
+            num_dummy_heads=num_dummy_heads,
+            use_data_parallel=use_data_parallel,
+            use_dp_attention_reduce=_is_cpu and not use_data_parallel,
             customized_position_embedding_applier=apply_vision_rotary,
         )
 

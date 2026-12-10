@@ -72,6 +72,7 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  silu_clamped = 3,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
@@ -87,6 +88,9 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;
+  }
+  if (activation.value() == "silu_clamped") {
+    return CPUActMethod::silu_clamped;
   }
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
@@ -351,6 +355,7 @@ void shared_expert_fp8_kernel_impl(
     int64_t block_size_K,
     const scalar_t* __restrict__ fused_experts_out,
     float routed_scaling_factor,
+    float swiglu_limit,
     int64_t M,
     int64_t N,
     int64_t K);

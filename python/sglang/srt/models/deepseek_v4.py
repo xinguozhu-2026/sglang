@@ -199,6 +199,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     _tbo_run_moe,
 )
 from sglang.srt.models.deepseek_common.utils import (
+    _is_cpu,
     _is_cuda,
     _is_hip,
     _is_npu,
@@ -236,6 +237,8 @@ from sglang.srt.utils import (
     is_gfx942_supported,
     is_gfx1250_supported,
     log_info_on_rank0,
+    cpu_has_amx_support,
+    use_intel_amx_backend,
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 from sglang.srt.utils.custom_op import register_custom_op
@@ -313,8 +316,10 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
     if not (_FP8_WO_A_GEMM and isinstance(quant_config, Fp8Config)):
         return False
     block = quant_config.weight_block_size
-    return block == [128, 128] or (
-        block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled()
+    return (
+        block == [128, 128]
+        or (block == [32, 32] and _is_hip and _hip.wo_a_fp8_block32_enabled())
+        or (block == [32, 32] and _is_cpu and cpu_has_amx_support())
     )
 
 
@@ -509,10 +514,17 @@ def _apply_wo_a_bf16_matmul(
     fast_path: bool = False,
     fp8_grid: bool = False,
     emit_fp8: bool = False,
+    cpu_packed: bool = False,
 ) -> torch.Tensor | Mxfp8SwizzledInput | Fp8GridActivation | Mxfp8Activation:
     # o [T, G, D] @ wo_a [G, R, D] -> [T, G, R]; the fast paths below are gated
     # on the exact validated TP4 shapes and write token-major output directly.
     global _wo_a_aiter_batched_gemm_disabled
+    if cpu_packed:
+        out = o.new_empty(o.shape[0], wo_a.shape[0], wo_a.shape[1])
+        torch.ops.sgl_kernel.bmm_cpu(
+            out.transpose(0, 1), o.transpose(0, 1), wo_a, True, None
+        )
+        return out
     # the gfx950 routes, like the CUDA ones, are V4.1's (fast_path); DSv4 keeps the
     # aiter batched GEMM / einsum below
     hip_fast_path = fast_path and _is_hip and _is_gfx95_supported
@@ -1177,7 +1189,8 @@ class MqaAttentionBase(nn.Module):
             # that is aiter's B-preshuffle, which silently permutes the weight
             # in place (same shape, dtype and strides) and makes this GEMM
             # return noise.
-            self.wo_a.keep_plain_weight_layout = True
+            if not _is_cpu:
+                self.wo_a.keep_plain_weight_layout = True
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
             self.hidden_size,
@@ -1257,7 +1270,7 @@ class MqaAttentionBase(nn.Module):
         return ok and not use_flashinfer_bi_quantizers(self.wo_b.weight.device)
 
     def _kernel_num_heads(self, num_tokens: int) -> int:
-        if self.attn_tp_size == 1:
+        if self.attn_tp_size == 1 or _is_cpu:
             return self.n_local_heads
 
         if _is_npu and self.is_dsv41:
@@ -1485,14 +1498,18 @@ class MQALayer(MqaAttentionBase):
         if self.compress_ratio:
             active_rope_scaling = dict(self.rope_scaling or {})
             active_rope_scaling["rope_type"] = "deepseek_yarn"
-        self.rotary_emb = get_rope_wrapper(
-            head_size=self.rope_head_dim,
-            rotary_dim=self.rope_head_dim,
-            max_position=config.max_position_embeddings,
-            base=self.rope_base,
-            rope_scaling=active_rope_scaling,
-            is_neox_style=False,
-            device=get_device().device,
+        self.rotary_emb = (
+            None
+            if _is_cpu
+            else get_rope_wrapper(
+                head_size=self.rope_head_dim,
+                rotary_dim=self.rope_head_dim,
+                max_position=config.max_position_embeddings,
+                base=self.rope_base,
+                rope_scaling=active_rope_scaling,
+                is_neox_style=False,
+                device=get_device().device,
+            )
         )
 
         if _is_npu:
@@ -3187,6 +3204,18 @@ class MQALayer(MqaAttentionBase):
                     perm_x2=(0, 1, 2),
                     perm_y=(1, 0, 2),
                 )
+            elif self.wo_a_fp8 and _is_cpu:
+                T, G, D = o.shape
+                R = self.o_lora_rank
+                block_n, block_k = self.wo_a.quant_method.weight_block_size
+                o = torch.ops.sgl_kernel.fp8_scaled_bmm_cpu(
+                    o.contiguous(),
+                    self.wo_a.weight.view(G, R, D),
+                    self.wo_a.weight_scale_inv.view(G, R // block_n, D // block_k),
+                    [block_n, block_k],
+                    o.dtype,
+                    True,
+                )
             elif self.wo_a_fp8 and _wo_a_fp8_mxscale is not None:
                 # ROCm gfx950/gfx1250: same fp8 absorb GEMM as the DeepGEMM path below,
                 # but through aiter's e8m0 block-scale batched GEMM. The
@@ -3257,6 +3286,7 @@ class MQALayer(MqaAttentionBase):
                             fp8_grid=_is_hip and _hip.wo_a_emits_fp8_grid(self),
                             emit_fp8=_is_hip
                             and _hip.wo_b_emits_mxfp8(self, o.shape[0]),
+                            cpu_packed=use_intel_amx_backend(self.wo_a),
                         )
                 else:
                     o = _apply_gguf_grouped_wo_a(
@@ -5433,6 +5463,8 @@ class DeepseekV4ForCausalLM(
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
+        if _is_cpu:
+            return
         if _FP8_WO_A_UE8M0:
             from deep_gemm import transform_sf_into_required_layout
 
@@ -5632,7 +5664,12 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if (
+            _is_npu
+            or _is_xpu
+            or _is_cpu
+            or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        ):
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
@@ -6024,6 +6061,15 @@ class DeepseekV4ForCausalLM(
                                         )
                                     continue
                                 param = params_dict[name]
+                                if (
+                                    _is_cpu
+                                    and name.endswith(".attn_sink")
+                                    and loaded_weight.numel() < param.numel()
+                                ):
+                                    loaded_weight = F.pad(
+                                        loaded_weight,
+                                        (0, param.numel() - loaded_weight.numel()),
+                                    )
 
                                 weight_loader = auto_weight_loader(param)
                                 maybe_executor_submit(
