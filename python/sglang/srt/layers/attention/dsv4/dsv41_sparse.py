@@ -37,8 +37,12 @@ def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
 
 
 def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):
-    """RoPE plus fake FP4 quantization, fused for bf16 inputs on CUDA and ROCm. With
+    """RoPE plus fake FP4 quantization, fused for bf16 inputs on CUDA, ROCm, and CPU. With
     positions, freqs is the whole table and the fused kernel gathers freqs[positions]."""
+    if x.device.type == "cpu":
+        return torch.ops.sgl_kernel.rope_fake_quant_fp4_cpu(
+            x, freqs, rope_dim, compressed_kv, positions
+        )
     if _fused_dsv41_kernels(x) and x.dtype == torch.bfloat16:
         from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
             rope_tail_fake_quant_fp4,

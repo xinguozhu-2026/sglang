@@ -31,6 +31,9 @@ class IntelAMXAttnBackend(AttentionBackend):
         self.max_kv_len = self.req_to_token_pool.row_width
         self.token_to_kv_pool = model_runner.token_to_kv_pool
         self.runner_ids = model_runner.runner_ids
+        self.is_dsv4 = False
+        if self._init_dsv4_if_needed(model_runner):
+            return
         self.use_mla = model_runner.use_mla_backend
 
         # full->SWA translated out_cache_loc, computed once per forward (the only
@@ -121,6 +124,8 @@ class IntelAMXAttnBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
 
+        if self.is_dsv4:
+            return self._init_dsv4_forward_metadata(forward_batch)
         bs = forward_batch.batch_size
         attn_logits = torch.zeros(
             (
@@ -209,6 +214,8 @@ class IntelAMXAttnBackend(AttentionBackend):
         forward_mode,
         spec_info,
     ):
+        if self.is_dsv4:
+            return
         attn_logits = torch.zeros(
             (
                 bs,
@@ -237,7 +244,21 @@ class IntelAMXAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        *,
+        compress_ratio: int = 0,
+        attn_sink: torch.Tensor | None = None,
+        **kwargs,
     ):
+        if self.is_dsv4:
+            return self._forward_dsv4_attention(
+                q,
+                k,
+                layer,
+                forward_batch,
+                compress_ratio=compress_ratio,
+                attn_sink=attn_sink if attn_sink is not None else sinks,
+                save_kv_cache=save_kv_cache,
+            )
         if layer.qk_head_dim != layer.v_head_dim:
             o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
         else:
@@ -325,7 +346,21 @@ class IntelAMXAttnBackend(AttentionBackend):
         forward_batch: ForwardBatch,
         save_kv_cache=True,
         sinks=None,
+        *,
+        compress_ratio: int = 0,
+        attn_sink: torch.Tensor | None = None,
+        **kwargs,
     ):
+        if self.is_dsv4:
+            return self._forward_dsv4_attention(
+                q,
+                k,
+                layer,
+                forward_batch,
+                compress_ratio=compress_ratio,
+                attn_sink=attn_sink if attn_sink is not None else sinks,
+                save_kv_cache=save_kv_cache,
+            )
         if self.draft_decode_metadata is not None:
             req_to_token, seq_lens, req_pool_indices = self.draft_decode_metadata
         else:
@@ -423,6 +458,346 @@ class IntelAMXAttnBackend(AttentionBackend):
             )
             self._attn_logits_buffers[key] = buffer
         return buffer[:num_seqs]
+
+    def _init_dsv4_if_needed(self, model_runner: ModelRunner) -> bool:
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+        if not isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool):
+            return False
+        assert model_runner.spec_algorithm.is_none(), (
+            "IntelAMXAttnBackend DeepSeek-V4.1 path does not yet support speculative decoding"
+        )
+        text_cfg = model_runner.model_config.hf_text_config
+        self.is_dsv4 = True
+        self.req_to_token = model_runner.req_to_token_pool.req_to_token
+        self.dsv4_window = text_cfg.sliding_window
+        self.dsv4_topk = getattr(text_cfg, "index_topk", 0)
+        self.v_head_dim = text_cfg.qk_nope_head_dim + text_cfg.qk_rope_head_dim
+        self.num_head = (
+            model_runner.model_config.num_attention_heads // get_parallel().attn_tp_size
+        )
+        self.swa_out_cache_loc = None
+        self._dsv4_meta: dict | None = None
+        self.dsv4_sparse_attn_fwd = torch.ops.sgl_kernel.sparse_attention_cpu
+        self.dsv4_fp4_indexer_logits = torch.ops.sgl_kernel.fp4_indexer_logits_cpu
+        self.dsv4_indexer_select_topk = torch.ops.sgl_kernel.indexer_select_topk_cpu
+        self._dsv4_win_arange = torch.arange(self.dsv4_window, dtype=torch.long)
+        self._dsv4_cand_arange_cache: dict[int, torch.Tensor] = {}
+        return True
+
+    def _init_dsv4_forward_metadata(self, forward_batch: ForwardBatch) -> None:
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import token_req_indices
+
+        if forward_batch.forward_mode.is_idle():
+            self._dsv4_meta = None
+            self.swa_out_cache_loc = None
+            return
+        num_tokens = forward_batch.positions.numel()
+        if forward_batch.forward_mode.is_decode():
+            req_indices = forward_batch.req_pool_indices.long()
+        else:
+            req_indices = token_req_indices(forward_batch, num_tokens=num_tokens).long()
+
+        self.swa_out_cache_loc = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+            forward_batch.out_cache_loc
+        )
+        win_positions = (
+            forward_batch.positions[:, None]
+            - self.dsv4_window
+            + 1
+            + self._dsv4_win_arange
+        )
+        full_slots = self.req_to_token[
+            req_indices[:, None], win_positions.clamp_min(0)
+        ].long()
+        swa_slots = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+            full_slots
+        ).long()
+        swa_slots = swa_slots.masked_fill((win_positions < 0) | (swa_slots <= 0), -1)
+
+        self._dsv4_meta = {
+            "req_indices": req_indices,
+            "swa_slots": swa_slots,
+            "empty_extra": torch.empty((num_tokens, 0), dtype=torch.long),
+            "selected": {},
+            "candidates": None,
+        }
+
+    def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        if self.swa_out_cache_loc is not None:
+            return self.swa_out_cache_loc
+        return self.token_to_kv_pool.translate_loc_from_full_to_swa(
+            forward_batch.out_cache_loc
+        )
+
+    def store_cache(
+        self, layer_id: int, swa_k: torch.Tensor, forward_batch: ForwardBatch
+    ) -> None:
+        self.token_to_kv_pool.set_swa_key_buffer_radix_fused(
+            layer_id, self.get_swa_out_cache_loc(forward_batch), swa_k
+        )
+
+    def forward_low_ratio_sources(
+        self, *, layer, x, q_lora, positions, forward_batch: ForwardBatch
+    ) -> None:
+        if forward_batch.forward_mode.is_idle():
+            return
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import token_req_indices
+
+        meta = self._dsv4_meta
+        req = (
+            meta["req_indices"]
+            if meta is not None and meta["req_indices"].numel() == x.size(0)
+            else token_req_indices(forward_batch, num_tokens=x.size(0)).long()
+        )
+        if layer.compressor is not None:
+            self._dsv4_compress(layer, x, req, positions, forward_batch)
+        if layer.indexer is not None:
+            self._dsv4_index(layer, x, q_lora, req, positions)
+
+    def _dsv4_compress(self, layer, x, req, pos, batch: ForwardBatch) -> None:
+        from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
+
+        pool = self.token_to_kv_pool
+        ratio = layer.compress_ratio
+        kv, score = layer.compressor.project(x)
+        if ratio == 2:
+            state = pool.get_attention_compress_states(layer.layer_id)
+            carried = state.get_state_by_state_loc(
+                state.translate_from_req_position_to_state_loc(req, pos - 1)
+            )
+            adjacent = torch.zeros(pos.numel(), dtype=torch.bool, device=pos.device)
+            adjacent[slice(1, None)] = (req[slice(1, None)] == req[slice(None, -1)]) & (
+                pos[slice(1, None)] == pos[slice(None, -1)] + 1
+            )
+            partner_kv = torch.where(adjacent[:, None], kv.roll(1, 0), carried.kv)
+            partner_score = torch.where(
+                adjacent[:, None], score.roll(1, 0), carried.score
+            )
+            pooled = layer.compressor.pool_pairs(
+                torch.stack((partner_kv, kv), dim=1),
+                torch.stack((partner_score, score), dim=1),
+            )
+            keep = torch.ones(pos.numel(), dtype=torch.bool, device=pos.device)
+            ring = state.ring_size
+            if pos.numel() > ring:
+                keep[:-ring] = req[:-ring] != req[ring:]
+            state.set_state_by_state_loc(
+                state.translate_from_req_position_to_state_loc(req[keep], pos[keep]),
+                KVAndScore.from_kv_score(kv=kv[keep], score=score[keep]),
+            )
+            valid = pos % 2 == 1
+            pooled = pooled[valid]
+        else:
+            valid = torch.ones(pos.numel(), dtype=torch.bool, device=pos.device)
+            pooled = kv
+
+        group_pos = pos[valid] - (ratio - 1)
+        slots = batch.out_cache_loc[valid] // ratio
+        latent = layer.compressor.finish(pooled)
+        freqs = layer.freqs_cis[group_pos]
+        if layer.indexer is not None and layer.indexer.owns_k:
+            pool.set_index_k_fp4(
+                layer.layer_id, slots, layer.indexer.index_keys(latent, freqs)
+            )
+        if pool.get_extra_key_layout(layer.layer_id).is_fp4:
+            pool.set_extra_key_buffer_fused(
+                layer.layer_id, slots, latent, freqs_cis=freqs
+            )
+            return
+        from sglang.srt.layers.attention.dsv4.dsv41_sparse import _rope_fq4
+
+        latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
+        pool.set_extra_key_buffer_fused(layer.layer_id, slots, latent)
+
+    def _dsv4_compressed_slots(self, req: int, length: int, ratio: int) -> torch.Tensor:
+        return (
+            self.req_to_token[req, ratio - 1 : length * ratio : ratio].long() // ratio
+        )
+
+    def _dsv4_index(self, layer, x, q_lora, req, pos) -> None:
+        meta = self._dsv4_meta
+        assert meta is not None, "init_forward_metadata must run before _dsv4_index"
+        indexer = layer.indexer
+        ratio = layer.compress_ratio
+        query = indexer.queries(q_lora, layer.freqs_cis, positions=pos)
+        weights = indexer.head_weights(x)
+        n_rows = pos.numel()
+        selected = torch.full((n_rows, self.dsv4_topk), -1, dtype=torch.long)
+        published = (
+            torch.full(
+                (n_rows, indexer.candidate_topk_blocks), -1, dtype=torch.int32
+            )
+            if indexer.is_candidate_source
+            else None
+        )
+
+        lengths_all = (pos + 1) // ratio
+        req_list = req.tolist()
+        len_list = lengths_all.tolist()
+        max_len_per_req: dict[int, int] = {}
+        for request, length in zip(req_list, len_list):
+            if length > max_len_per_req.get(request, 0):
+                max_len_per_req[request] = length
+
+        pool = self.token_to_kv_pool
+        idx_buf = pool.get_index_k_with_scale_buffer(layer.layer_id)
+        idx_page_size = pool.get_index_k_page_size(ratio)
+        req_slots: dict[int, torch.Tensor] = {}
+        for request, max_len in max_len_per_req.items():
+            if max_len > 0:
+                req_slots[request] = self._dsv4_compressed_slots(
+                    request, max_len, ratio
+                )
+
+        candidates = meta["candidates"] if indexer.uses_candidates else None
+        if indexer.uses_candidates:
+            assert candidates is not None, "CSA2 candidate source has not run yet"
+
+        r0 = 0
+        tile_limit = 64
+        while r0 < n_rows:
+            request = req_list[r0]
+            len0 = len_list[r0]
+            if len0 == 0:
+                r0 += 1
+                continue
+            r1 = r0 + 1
+            tile_max_len = len0
+            while (
+                r1 < n_rows
+                and (r1 - r0) < tile_limit
+                and req_list[r1] == request
+                and len_list[r1] > 0
+            ):
+                if len_list[r1] > tile_max_len:
+                    tile_max_len = len_list[r1]
+                r1 += 1
+
+            all_slots = req_slots[request]
+            # Fast single-row candidate-filtered decode: only scan candidate slots in MXFP4 cache.
+            if candidates is not None and (r1 - r0) == 1:
+                length = len0
+                cand_blocks = candidates[r0]
+                bs = indexer.candidate_block_size
+                valid_blocks = cand_blocks[cand_blocks >= 0]
+                if valid_blocks.numel() * bs < length:
+                    bs_arange = self._dsv4_cand_arange_cache.get(bs)
+                    if bs_arange is None:
+                        bs_arange = torch.arange(bs, dtype=torch.long)
+                        self._dsv4_cand_arange_cache[bs] = bs_arange
+                    cand_pos = (
+                        valid_blocks.to(torch.long)[:, None] * bs + bs_arange
+                    ).reshape(-1)
+                    cand_pos = cand_pos[cand_pos < length]
+                    if cand_pos.numel() > 0:
+                        cand_slots = all_slots[cand_pos]
+                        cand_scores = self.dsv4_fp4_indexer_logits(
+                            query[r0:r1],
+                            weights[r0:r1],
+                            idx_buf,
+                            cand_slots,
+                            idx_page_size,
+                        ).select(0, 0)
+                        count = min(self.dsv4_topk, cand_pos.numel())
+                        indices = cand_scores.topk(count, sorted=False).indices
+                        selected[r0, :count] = cand_slots[indices]
+                    r0 = r1
+                    continue
+
+            tile_slots = all_slots[:tile_max_len]
+            tile_scores = self.dsv4_fp4_indexer_logits(
+                query[r0:r1],
+                weights[r0:r1],
+                idx_buf,
+                tile_slots,
+                idx_page_size,
+            )
+            sel_tile, pub_tile = self.dsv4_indexer_select_topk(
+                tile_scores,
+                tile_slots,
+                lengths_all[r0:r1],
+                self.dsv4_topk,
+                candidates[r0:r1] if candidates is not None else None,
+                indexer.candidate_block_size,
+                indexer.candidate_topk_blocks if indexer.is_candidate_source else 0,
+            )
+            selected[r0:r1] = sel_tile
+            if published is not None:
+                published[r0:r1] = pub_tile
+            r0 = r1
+
+        meta["selected"][ratio] = selected
+        if published is not None:
+            meta["candidates"] = published
+
+    def _forward_dsv4_attention(
+        self,
+        q,
+        k,
+        layer,
+        forward_batch: ForwardBatch,
+        *,
+        compress_ratio,
+        attn_sink,
+        save_kv_cache,
+    ):
+        if save_kv_cache and k is not None:
+            self.store_cache(layer.layer_id, k, forward_batch)
+        meta = self._dsv4_meta
+        assert meta is not None, "init_forward_metadata must run before attention"
+        pool = self.token_to_kv_pool
+        swa_cache = pool.get_swa_raw_buffer(layer.layer_id).view(torch.uint8)
+        swa_page_size = pool.swa_kv_pool.page_size
+        swa_layout_id = pool.swa_kv_pool.kv_layout.layout_id
+        if compress_ratio:
+            _, compress_layer_id, compress_kv_pool = pool.layer_mapping[layer.layer_id]
+            extra_cache = compress_kv_pool.kv_buffer[compress_layer_id].view(torch.uint8)
+            extra_page_size = compress_kv_pool.page_size
+            extra_layout_id = compress_kv_pool.kv_layout.layout_id
+            extra_slots = meta["selected"][compress_ratio]
+        else:
+            extra_cache = swa_cache
+            extra_page_size = swa_page_size
+            extra_layout_id = swa_layout_id
+            extra_slots = meta["empty_extra"]
+        return self.dsv4_sparse_attn_fwd(
+            q.contiguous(),
+            swa_cache,
+            extra_cache,
+            meta["swa_slots"],
+            extra_slots,
+            attn_sink.float().contiguous(),
+            float(layer.scaling),
+            swa_page_size,
+            swa_layout_id,
+            extra_page_size,
+            extra_layout_id,
+        )
+
+    def forward(
+        self,
+        q,
+        k,
+        v,
+        layer,
+        forward_batch: ForwardBatch,
+        save_kv_cache=True,
+        **kwargs,
+    ):
+        if self.is_dsv4:
+            if forward_batch.forward_mode.is_idle():
+                return torch.empty_like(q)
+            if forward_batch.forward_mode.is_decode():
+                return self.forward_decode(
+                    q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+                )
+            return self.forward_extend(
+                q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+            )
+        return super().forward(
+            q, k, v, layer, forward_batch, save_kv_cache=save_kv_cache, **kwargs
+        )
 
 
 class IntelAMXMultiStepDraftBackend:

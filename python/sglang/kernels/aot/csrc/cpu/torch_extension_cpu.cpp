@@ -22,6 +22,7 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
@@ -100,6 +101,27 @@ void fused_qk_norm_rope_cpu(
     const at::Tensor& position_ids,
     const at::Tensor& cos_sin_cache,
     int64_t rotary_dim);
+
+// mhc
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_split_sinkhorn_cpu(
+    const at::Tensor& mixes,
+    const at::Tensor& scale,
+    const at::Tensor& base,
+    int64_t hc_mult,
+    int64_t sinkhorn_iters,
+    double eps);
+std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_mix_stats_sinkhorn_cpu(
+    const at::Tensor& x_flat,
+    const at::Tensor& hc_fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    int64_t hc_mult,
+    int64_t sinkhorn_iters,
+    double rms_eps,
+    double eps);
+at::Tensor hc_combine_cpu(const at::Tensor& x_flat, const at::Tensor& pre, int64_t hc);
+at::Tensor
+mhc_post_cpu(const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post_mix, const at::Tensor& comb);
 
 // fused_qk_rmsnorm
 std::tuple<at::Tensor, at::Tensor> fused_qk_rmsnorm_cpu(
@@ -254,6 +276,8 @@ std::tuple<at::Tensor, at::Tensor> biased_grouped_topk_cpu(
     int64_t num_fused_shared_experts,
     std::optional<double> routed_scaling_factor,
     std::optional<at::Tensor> num_token_non_padded);
+std::tuple<at::Tensor, at::Tensor> sqrtsoftplus_topk_cpu(
+    const at::Tensor& logits, const std::optional<at::Tensor>& bias, int64_t topk, bool renormalize);
 
 // attention
 void decode_attention_cpu(
@@ -300,6 +324,33 @@ void extend_attention_cpu(
     std::optional<at::Tensor> sinks,
     std::optional<at::Tensor> tree_mask,
     bool is_causal = true);
+
+at::Tensor sparse_attention_cpu(
+    const at::Tensor& q,
+    const at::Tensor& swa_cache,
+    const at::Tensor& extra_cache,
+    const at::Tensor& swa_slots,
+    const at::Tensor& extra_slots,
+    const at::Tensor& attn_sink,
+    double scaling,
+    int64_t swa_page_size,
+    int64_t swa_layout,
+    int64_t extra_page_size,
+    int64_t extra_layout);
+at::Tensor fp4_indexer_logits_cpu(
+    const at::Tensor& q,
+    const at::Tensor& weights,
+    const at::Tensor& index_k_cache,
+    const at::Tensor& slots,
+    int64_t page_size);
+std::tuple<at::Tensor, at::Tensor> indexer_select_topk_cpu(
+    const at::Tensor& scores,
+    const at::Tensor& slots,
+    const at::Tensor& lengths,
+    int64_t topk,
+    const std::optional<at::Tensor>& candidate_blocks,
+    int64_t candidate_block_size,
+    int64_t candidate_topk_blocks);
 
 // flash attention
 at::Tensor flash_attn_varlen_func(
@@ -368,6 +419,13 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
     at::Tensor& mat2,
     at::Tensor& scales2,
     const std::optional<at::Tensor>& bias,
+    at::ScalarType out_dtype,
+    bool is_vnni);
+at::Tensor fp8_scaled_bmm_cpu(
+    at::Tensor& mat1,
+    at::Tensor& mat2,
+    at::Tensor& scales2,
+    std::vector<int64_t> block_size,
     at::ScalarType out_dtype,
     bool is_vnni);
 
@@ -449,7 +507,8 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<double> swiglu_limit);
 
 // weight absorption
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
@@ -570,6 +629,19 @@ void rotary_embedding_cpu(
     bool is_neox);
 void apply_rotary_pos_emb_cpu(
     at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin, int64_t unsqueeze_dim);
+void apply_rotary_emb_cpu(
+    at::Tensor& query,
+    std::optional<at::Tensor> key,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    bool inverse);
+void rmsnorm_rope_cpu(
+    at::Tensor& input,
+    const std::optional<at::Tensor>& weight,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    std::optional<double> eps,
+    bool inverse);
 
 // multidimensional rope
 void apply_multidimensional_rope_cpu(at::Tensor& query, at::Tensor& key, at::Tensor& cos, at::Tensor& sin);
@@ -697,6 +769,32 @@ void store_cache_cpu(
 
 void copy_all_layer_kv_cache_cpu(
     const at::Tensor& data_ptrs, const at::Tensor& strides, const at::Tensor& tgt_loc, const at::Tensor& src_loc);
+void store_fp4_index_k_cpu(const at::Tensor& input, at::Tensor& cache, const at::Tensor& loc, int64_t page_size);
+at::Tensor gather_dequant_fp4_index_k_cpu(const at::Tensor& cache, const at::Tensor& slots, int64_t page_size);
+void store_paged_kv_cpu(
+    const at::Tensor& input,
+    at::Tensor& cache,
+    const at::Tensor& indices,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& freqs_cis);
+void rmsnorm_rope_store_kv_cpu(
+    const at::Tensor& kv,
+    const at::Tensor& kv_weight,
+    double eps,
+    const at::Tensor& freqs_cis,
+    const at::Tensor& positions,
+    const at::Tensor& out_loc,
+    at::Tensor& cache,
+    int64_t page_size,
+    int64_t layout,
+    const std::optional<at::Tensor>& q);
+at::Tensor rope_fake_quant_fp4_cpu(
+    const at::Tensor& input,
+    const at::Tensor& freqs_cis,
+    int64_t rope_dim,
+    bool compressed_kv,
+    const std::optional<at::Tensor>& positions);
 
 // [NOTE] When registering kernels, we should accurately describe the in-place information.
 // Taking fused_add_rmsnorm_cpu as an example, add `Tensor(a!)` modifier to all tensors that
@@ -705,6 +803,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
+  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float swiglu_limit) -> ()");
+  m.impl("silu_and_mul_clamp_cpu", torch::kCPU, &silu_and_mul_clamp_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);
   m.def("gelu_and_mul_cpu(Tensor input) -> Tensor");
@@ -745,6 +845,19 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fused_qk_norm_rope_cpu(Tensor(a!) q, Tensor(b!) k, Tensor q_weight, Tensor k_weight, float eps, "
       "bool is_neox, Tensor position_ids, Tensor cos_sin_cache, int rotary_dim) -> ()");
   m.impl("fused_qk_norm_rope_cpu", torch::kCPU, &fused_qk_norm_rope_cpu);
+  // mhc
+  m.def(
+      "hc_split_sinkhorn_cpu(Tensor mixes, Tensor scale, Tensor base, int hc_mult, int sinkhorn_iters, "
+      "float eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_split_sinkhorn_cpu", torch::kCPU, &hc_split_sinkhorn_cpu);
+  m.def(
+      "hc_mix_stats_sinkhorn_cpu(Tensor x_flat, Tensor hc_fn, Tensor hc_scale, Tensor hc_base, int hc_mult, int "
+      "sinkhorn_iters, float rms_eps, float eps) -> (Tensor, Tensor, Tensor)");
+  m.impl("hc_mix_stats_sinkhorn_cpu", torch::kCPU, &hc_mix_stats_sinkhorn_cpu);
+  m.def("hc_combine_cpu(Tensor x_flat, Tensor pre, int hc) -> Tensor");
+  m.impl("hc_combine_cpu", torch::kCPU, &hc_combine_cpu);
+  m.def("mhc_post_cpu(Tensor x, Tensor residual, Tensor post_mix, Tensor comb) -> Tensor");
+  m.impl("mhc_post_cpu", torch::kCPU, &mhc_post_cpu);
   m.def(
       "fused_qk_rmsnorm_cpu(Tensor q, Tensor k, Tensor q_weight, Tensor k_weight, float eps) -> "
       "(Tensor, Tensor)");
@@ -877,6 +990,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "renormalize, int num_expert_group, int topk_group, int num_fused_shared_experts, float? routed_scaling_factor, "
       "Tensor? num_token_non_padded) -> (Tensor, Tensor)");
   m.impl("biased_grouped_topk_cpu", torch::kCPU, &biased_grouped_topk_cpu);
+  m.def(
+      "sqrtsoftplus_topk_cpu(Tensor logits, Tensor? bias, int topk, "
+      "bool renormalize=False) -> (Tensor, Tensor)");
+  m.impl("sqrtsoftplus_topk_cpu", torch::kCPU, &sqrtsoftplus_topk_cpu);
 
   // decode
   m.def(
@@ -895,6 +1012,19 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "sliding_window_size, Tensor? "
       "encoder_lens, Tensor? sinks, Tensor? tree_mask=None, bool is_causal=True) -> ()");
   m.impl("extend_attention_cpu", torch::kCPU, &extend_attention_cpu);
+  m.def(
+      "sparse_attention_cpu(Tensor q, Tensor swa_cache, Tensor extra_cache, "
+      "Tensor swa_slots, Tensor extra_slots, Tensor attn_sink, float scaling, "
+      "int swa_page_size=0, int swa_layout=0, int extra_page_size=0, int extra_layout=0) -> Tensor");
+  m.impl("sparse_attention_cpu", torch::kCPU, &sparse_attention_cpu);
+  m.def(
+      "fp4_indexer_logits_cpu(Tensor q, Tensor weights, Tensor index_k_cache, "
+      "Tensor slots, int page_size) -> Tensor");
+  m.impl("fp4_indexer_logits_cpu", torch::kCPU, &fp4_indexer_logits_cpu);
+  m.def(
+      "indexer_select_topk_cpu(Tensor scores, Tensor slots, Tensor lengths, int topk, Tensor? candidate_blocks, "
+      "int candidate_block_size, int candidate_topk_blocks) -> (Tensor, Tensor)");
+  m.impl("indexer_select_topk_cpu", torch::kCPU, &indexer_select_topk_cpu);
 
   // flash attn
   m.def(
@@ -949,6 +1079,10 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "fp8_per_tensor_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, ScalarType "
       "out_dtype, bool is_vnni) -> Tensor");
   m.impl("fp8_per_tensor_scaled_mm_cpu", torch::kCPU, &fp8_per_tensor_scaled_mm_cpu);
+  m.def(
+      "fp8_scaled_bmm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, int[] block_size, ScalarType "
+      "out_dtype, bool is_vnni) -> Tensor");
+  m.impl("fp8_scaled_bmm_cpu", torch::kCPU, &fp8_scaled_bmm_cpu);
 
   // mxfp4 gemm
   m.def("mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, Tensor? bias, bool is_vnni) -> Tensor");
@@ -1017,7 +1151,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "shared_expert_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor? fused_experts_out, float? "
       "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, Tensor? w1_scale, Tensor? "
-      "w2_scale, int[]? block_size, bool is_vnni) -> Tensor");
+      "w2_scale, int[]? block_size, bool is_vnni, float? swiglu_limit=None) -> Tensor");
   m.impl("shared_expert_cpu", torch::kCPU, &shared_expert_cpu);
 
   // causal conv1d
@@ -1086,6 +1220,14 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "apply_rotary_pos_emb_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin, int unsqueeze_dim=1) -> ()");
   m.impl("apply_rotary_pos_emb_cpu", torch::kCPU, &apply_rotary_pos_emb_cpu);
+  m.def(
+      "apply_rotary_emb_cpu(Tensor(a!) query, Tensor(b!)? key, Tensor freqs_cis, Tensor positions, "
+      "bool inverse=False) -> ()");
+  m.impl("apply_rotary_emb_cpu", torch::kCPU, &apply_rotary_emb_cpu);
+  m.def(
+      "rmsnorm_rope_cpu(Tensor(a!) input, Tensor? weight, Tensor freqs_cis, "
+      "Tensor positions, float? eps=None, bool inverse=False) -> ()");
+  m.impl("rmsnorm_rope_cpu", torch::kCPU, &rmsnorm_rope_cpu);
 
   // multidimensional rope
   m.def("apply_multidimensional_rope_cpu(Tensor(a!) query, Tensor(b!) key, Tensor cos, Tensor sin) -> ()");
@@ -1170,6 +1312,22 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // raw base pointers), which schema-level alias annotations cannot express.
   m.def("copy_all_layer_kv_cache_cpu(Tensor data_ptrs, Tensor strides, Tensor tgt_loc, Tensor src_loc) -> ()");
   m.impl("copy_all_layer_kv_cache_cpu", torch::kCPU, &copy_all_layer_kv_cache_cpu);
+  m.def("store_fp4_index_k_cpu(Tensor input, Tensor(a!) cache, Tensor loc, int page_size) -> ()");
+  m.impl("store_fp4_index_k_cpu", torch::kCPU, &store_fp4_index_k_cpu);
+  m.def("gather_dequant_fp4_index_k_cpu(Tensor cache, Tensor slots, int page_size) -> Tensor");
+  m.impl("gather_dequant_fp4_index_k_cpu", torch::kCPU, &gather_dequant_fp4_index_k_cpu);
+  m.def(
+      "store_paged_kv_cpu(Tensor input, Tensor(a!) cache, Tensor indices, int page_size, int layout, "
+      "Tensor? freqs_cis=None) -> ()");
+  m.impl("store_paged_kv_cpu", torch::kCPU, &store_paged_kv_cpu);
+  m.def(
+      "rmsnorm_rope_store_kv_cpu(Tensor kv, Tensor kv_weight, float eps, Tensor freqs_cis, Tensor positions, "
+      "Tensor out_loc, Tensor(a!) cache, int page_size, int layout, Tensor(b!)? q=None) -> ()");
+  m.impl("rmsnorm_rope_store_kv_cpu", torch::kCPU, &rmsnorm_rope_store_kv_cpu);
+  m.def(
+      "rope_fake_quant_fp4_cpu(Tensor input, Tensor freqs_cis, int rope_dim, "
+      "bool compressed_kv=False, Tensor? positions=None) -> Tensor");
+  m.impl("rope_fake_quant_fp4_cpu", torch::kCPU, &rope_fake_quant_fp4_cpu);
 }
 
 TORCH_LIBRARY_IMPL(sgl_kernel, CatchAll, m) {
