@@ -57,12 +57,13 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
-from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
+from sglang.srt.utils import is_cpu, is_gfx95_supported, is_hip, is_npu, is_xpu
 
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_is_cpu = is_cpu()
 
 
 # The fused all-reduce epilogues have world-size-templated kernels for TP2 and TP4.
@@ -472,6 +473,17 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.eps,
             )
         return pre, post, comb
+    if _is_cpu and x.dtype == torch.bfloat16:
+        return hc_mix_stats_sinkhorn(
+            x_flat.contiguous(),
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
     if x.is_cuda and torch.version.cuda is not None:
         # cuBLAS/torch reductions can change order with num_tokens; this kernel
         # keeps the mixing and RMS reductions batch-invariant.
@@ -675,6 +687,9 @@ def post(
         from sglang.srt.models.deepseek_v4 import get_mhc_ops
 
         return get_mhc_ops().mhc_post(x, residual, post_mix, comb)
+
+    if _is_cpu:
+        return torch.ops.sgl_kernel.mhc_post_cpu(x, residual, post_mix, comb)
 
     if (
         get_platform().is_blackwell

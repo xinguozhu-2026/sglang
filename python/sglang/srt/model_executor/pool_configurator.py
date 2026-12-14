@@ -72,10 +72,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils.common import ceil_align, ceil_div
-from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
+from sglang.srt.utils.device import is_cpu, is_float4_e2m1fn_x2, is_hip, is_npu
 
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_cpu = is_cpu()
 
 
 @dataclass
@@ -1497,7 +1498,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         # keeps the FP8 estimate.
         self.indexer_bytes_per_token = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
-            _is_hip and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
+            (_is_hip or _is_cpu) and get_exec().kernel.enable_deepseek_v4_fp4_indexer,
         )
         self.context_len = kvc.model_config.context_len
         # PP-local slice; matches DeepSeekV4TokenToKVPool's stage_ratios.

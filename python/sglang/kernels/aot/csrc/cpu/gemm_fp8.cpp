@@ -189,7 +189,7 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
     constexpr int ROWS = BLOCK_M;
     constexpr int COLS = BLOCK_N / 16;
 
-    const int64_t KB = div_up(K, (int64_t)BLOCK_K);
+    const int64_t KB = div_up(K, block_size_K);
 
     // prefetch distance
     constexpr int PREFETCH_SIZE_K = 64;
@@ -243,10 +243,10 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, float, has_bias, BLOC
       vsum[i] = _mm512_dpbf16_ps(vsum[i], va, vb[col]);
     };
 
-    constexpr int64_t BLOCK_K2 = BLOCK_K >> 1;
+    const int64_t block_k2 = block_size_K >> 1;
     for (int64_t kb = 0; kb < KB; ++kb) {
-      int64_t kb_start = kb * BLOCK_K2;
-      int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
+      int64_t kb_start = kb * block_k2;
+      int64_t kb_end = std::min(K >> 1, kb_start + block_k2);
       // 1. load scale vector
       vscale = _mm512_set1_ps(scale[kb]);
       vscale = _mm512_mul_ps(vscale, vexp);
@@ -412,6 +412,7 @@ struct brgemm {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     TORCH_CHECK(false, "struct brgemm: primary template not implemented!");
   }
@@ -454,6 +455,7 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     constexpr int BLOCK_N = block_size_n();
 
@@ -461,10 +463,8 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, float, has_bias> {
     const int ldb_tmp = BLOCK_N;
 
     if (do_unpack) {
-      for (int k = 0; k < K; k += BLOCK_K) {
-        int kb_size = std::min(BLOCK_K, K - k);
-
-        int idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
+      for (int k = 0, idx = 0; k < K; k += block_size_K, ++idx) {
+        int kb_size = std::min(block_size_K, K - k);
         unpack_B(Btmp + k * ldb_tmp, B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
       }
     }
@@ -544,7 +544,7 @@ void tinygemm_kernel(
     bool do_unpack = true) {
   if (brg) {
     brgemm<scalar_t, packed_t, param_t, has_bias>::apply(
-        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, block_size_K, do_unpack);
     return;
   }
 
@@ -710,8 +710,8 @@ void fp8_scaled_mm_kernel_impl(
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
-      scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      scalar_t* __restrict__ Btmp = buffer ? buffer + tid * buffer_size_per_thread : nullptr;
+      float* __restrict__ Ctmp = Btmp ? (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K)) : nullptr;
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         const param_t* scale_ptr = scales2 + scale_offset_per_block(nb);
@@ -728,7 +728,7 @@ void fp8_scaled_mm_kernel_impl(
             /*   A            */ mat1 + mb_start * mat1_strideM,
             /*   B            */ mat2 + nb_start * packed_K,  // nb * BLOCK_N * K
             /*   C            */ out + mb_start * out_strideM + nb_start,
-            /*   Btmp         */ Btmp + nb_offset * BLOCK_N * K,
+            /*   Btmp         */ Btmp ? Btmp + nb_offset * BLOCK_N * K : nullptr,
             /*   Ctmp         */ Ctmp,
             /*   scale        */ scale_ptr,
             /*   bias         */ bias + nb_start,
@@ -776,8 +776,8 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
       int tid = get_thread_num();
-      scalar_t* __restrict__ Btmp = buffer + tid * buffer_size_per_thread;
-      float* __restrict__ Ctmp = (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K));
+      scalar_t* __restrict__ Btmp = buffer ? buffer + tid * buffer_size_per_thread : nullptr;
+      float* __restrict__ Ctmp = Btmp ? (float*)((void*)(Btmp + MAX_CACHE_BLOCK_SIZE * BLOCK_N * K)) : nullptr;
 
       loop_2d<packed_t>(mb0, mb1, nb0, nb1, BLOCK_N * K, [&](int64_t mb, int64_t nb, int64_t nb_offset) {
         int64_t mb_start = mb * BLOCK_M;
@@ -792,7 +792,7 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
             /*   A         */ mat1 + mb_start * mat1_strideM,
             /*   B         */ mat2 + nb_start * packed_K,
             /*   C         */ out + mb_start * out_strideM + nb_start,
-            /*   Btmp      */ Btmp + nb_offset * BLOCK_N * K,
+            /*   Btmp      */ Btmp ? Btmp + nb_offset * BLOCK_N * K : nullptr,
             /*   Ctmp      */ Ctmp,
             /*   scale     */ scale2,
             /*   bias      */ has_bias ? bias + nb_start : nullptr,
@@ -909,6 +909,29 @@ INSTANTIATE_TINYGEMM_TEMPLATE(at::Half, at::Float8_e4m3fn, float);
 INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::BFloat16);
 INSTANTIATE_TINYGEMM_TEMPLATE_PER_TENSOR(at::Half);
 
+inline const float* get_bias_data(const std::optional<at::Tensor>& bias, int64_t N) {
+  if (bias.has_value()) {
+    const auto& bias_ref = bias.value();
+    CHECK_EQ(bias_ref.size(0), N);
+    return bias_ref.data_ptr<float>();
+  }
+  return nullptr;
+}
+
+// FP8 and MXFP4 WoQ uses the same pattern:
+//   Btmp : [T, BLOCK_N * K]
+//   Ctmp : [T, BLOCK_M * BLOCK_N]
+inline at::Tensor alloc_thread_buffer(const at::TensorOptions& options, int64_t M, int64_t K) {
+  if (!can_use_brgemm<at::Float8_e4m3fn>(M)) {
+    return at::Tensor();
+  }
+  constexpr int64_t BLOCK_M = block_size_m();
+  constexpr int64_t BLOCK_N = block_size_n();
+  int num_threads = at::get_num_threads();
+  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
+  return at::empty({num_threads, size_per_thread}, options);
+}
+
 at::Tensor fp8_scaled_mm_cpu(
     at::Tensor& mat1,
     at::Tensor& mat2,
@@ -938,7 +961,7 @@ at::Tensor fp8_scaled_mm_cpu(
 
   constexpr int64_t BLOCK_N = block_size_n();
   TORCH_CHECK(block_size_N % BLOCK_N == 0, "fp8_scaled_mm_cpu: expect block_size_N to be multiples of BLOCK_N");
-  TORCH_CHECK(block_size_K == BLOCK_K, "fp8_scaled_mm_cpu: expect block_size_K equals to BLOCK_K");
+  TORCH_CHECK(block_size_K > 0 && block_size_K % 32 == 0, "fp8_scaled_mm_cpu: expect block_size_K to be a positive multiple of 32");
   CHECK_EQ(scales2.size(0), div_up(N, block_size_N));
   CHECK_EQ(scales2.size(1), div_up(K, block_size_K));
 
@@ -949,15 +972,7 @@ at::Tensor fp8_scaled_mm_cpu(
   TORCH_CHECK(scales2.scalar_type() == at::kFloat, "fp8_scaled_mm_cpu: expect scales to be float32.");
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
 
-  constexpr int64_t BLOCK_M = block_size_m();
-  int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
-  const float* bias_ptr = nullptr;
-  if (bias.has_value()) {
-    CHECK_EQ(bias.value().size(0), N);
-    bias_ptr = bias.value().data_ptr<float>();
-  }
+  auto buffer = alloc_thread_buffer(mat1.options(), M, K);
 
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_scaled_mm_kernel_impl", [&] {
     // used for lambda computing scale offset for each block
@@ -971,8 +986,8 @@ at::Tensor fp8_scaled_mm_cpu(
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scales2.data_ptr<float>(),
-        bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        get_bias_data(bias, N),
+        buffer.defined() ? buffer.data_ptr<scalar_t>() : nullptr,
         M,
         N,
         K,
@@ -980,7 +995,7 @@ at::Tensor fp8_scaled_mm_cpu(
         out.stride(0),
         block_size_N,
         block_size_K,
-        buffer.size(-1),
+        buffer.defined() ? buffer.size(-1) : 0,
         [&](int64_t nb) { return (nb / blocks_n_per_group) * scale_size_K; });
   });
 
@@ -1017,16 +1032,7 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
   TORCH_CHECK(scales2.numel() == 1, "fp8_per_tensor_scaled_mm_cpu: expect scales2 to have one element.");
 
   auto out = at::empty({M, N}, mat1.options().dtype(out_dtype));
-  constexpr int64_t BLOCK_M = block_size_m();
-  constexpr int64_t BLOCK_N = block_size_n();
-  int num_threads = at::get_num_threads();
-  int64_t size_per_thread = MAX_CACHE_BLOCK_SIZE * BLOCK_N * K + BLOCK_M * BLOCK_N * 2;
-  auto buffer = at::empty({num_threads, size_per_thread}, mat1.options());
-  const float* bias_ptr = nullptr;
-  if (bias.has_value()) {
-    CHECK_EQ(bias.value().size(0), N);
-    bias_ptr = bias.value().data_ptr<float>();
-  }
+  auto buffer = alloc_thread_buffer(mat1.options(), M, K);
 
   const float scale_val = scales2.item<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
@@ -1035,14 +1041,14 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
         mat1.data_ptr<scalar_t>(),
         packed_w.data_ptr<at::Float8_e4m3fn>(),
         scale_val,
-        bias_ptr,
-        buffer.data_ptr<scalar_t>(),
+        get_bias_data(bias, N),
+        buffer.defined() ? buffer.data_ptr<scalar_t>() : nullptr,
         M,
         N,
         K,
         mat1.stride(0),
         out.stride(0),
-        buffer.size(-1));
+        buffer.defined() ? buffer.size(-1) : 0);
   });
 
   return out;

@@ -577,7 +577,7 @@ class MoEGate(nn.Module):
                 torch.empty(config.n_routed_experts, dtype=torch.float32),
                 requires_grad=False,
             )
-        if _is_cpu and _is_cpu_amx_available:
+        if _is_cpu and _is_cpu_amx_available and self.weight.dtype != torch.float32:
             self.quant_method = PackWeightMethod(weight_names=["weight"])
         self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
             num_experts=config.n_routed_experts,
@@ -1492,10 +1492,24 @@ class DeepseekV2MoE(nn.Module):
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
     ) -> Union[torch.Tensor, MoEOutput]:
-        if self.shared_experts is not None and use_intel_amx_backend(
-            self.shared_experts.gate_up_proj
+        if (
+            self.shared_experts is not None
+            and not skip_shared_experts
+            and not return_moe_output
+            and not leave_output_sum
+            and not getattr(self, "is_hash", False)
+            and not self._shared_expert_tp1
+            and (
+                self.shared_experts.swiglu_limit is None
+                or self.shared_experts_is_fp8
+            )
+            and use_intel_amx_backend(self.shared_experts.gate_up_proj)
         ):
-            return self.forward_cpu(hidden_states)
+            return self.forward_cpu(
+                hidden_states,
+                input_ids_global=input_ids_global,
+                use_vision_topk=use_vision_topk,
+            )
         defer_shared = not self.experts.moe_runner_config.inplace
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
@@ -1625,10 +1639,15 @@ class DeepseekV2MoE(nn.Module):
     def forward_cpu(
         self,
         hidden_states: torch.Tensor,
+        input_ids_global: Optional[torch.Tensor] = None,
+        use_vision_topk: bool = False,
     ) -> torch.Tensor:
         # router_logits: (num_tokens, n_experts)
         router_logits = self.gate(hidden_states)
-        topk_output = self.topk(hidden_states, router_logits)
+        if use_vision_topk:
+            topk_output = vision_topk(self, router_logits, input_ids_global)
+        else:
+            topk_output = self.topk(hidden_states, router_logits)
         fused_experts_out = self.experts(
             hidden_states=hidden_states, topk_output=topk_output
         )
@@ -1644,7 +1663,11 @@ class DeepseekV2MoE(nn.Module):
             self.shared_experts.gate_up_proj.weight,
             self.shared_experts.down_proj.weight,
             fused_experts_out,
-            self.routed_scaling_factor,
+            (
+                1.0
+                if self.routed_scaling_factor_fused_in_topk
+                else self.routed_scaling_factor
+            ),
             True,  # inplace
             self.shared_experts_is_int8,  # use_int8_w8a8
             self.shared_experts_is_fp8,  # use_fp8_w8a16
@@ -1672,6 +1695,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             ),  # block_size
             True,  # is_vnni
+            self.shared_experts.swiglu_limit,  # swiglu_limit
         )
         if self.reduce_results:
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
