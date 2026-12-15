@@ -232,5 +232,54 @@ class TestSharedExpert(CustomTestCase):
                 self._fp8_shared_expert(*params)
 
 
+    def test_fp8_shared_expert_swiglu_limit(self):
+        dtype = torch.bfloat16
+        block_n, block_k = 32, 32
+        limit = 10.0
+        for m in [1, 3, 16]:
+            n, k = 384, 512
+            # Large activations so gate/up exceed swiglu_limit=10.0
+            hidden_states = torch.randn(m, k, dtype=dtype) * 2.0
+            w1_fp32 = torch.randn(2 * n, k) * 0.5
+            w2_fp32 = torch.randn(k, n) * 0.2
+            w1 = w1_fp32.clamp(fp8_min, fp8_max).to(torch.float8_e4m3fn)
+            w2 = w2_fp32.clamp(fp8_min, fp8_max).to(torch.float8_e4m3fn)
+            w1s = torch.rand(2 * n // block_n, k // block_k, dtype=torch.float32) * 0.2 + 0.05
+            w2s = torch.rand(k // block_n, n // block_k, dtype=torch.float32) * 0.2 + 0.05
+            fused_out = torch.randn(m, k, dtype=dtype) * 0.5
+
+            w1_deq = (
+                w1.float()
+                * w1s.repeat_interleave(block_n, dim=0).repeat_interleave(block_k, dim=1)
+            ).to(dtype)
+            w2_deq = (
+                w2.float()
+                * w2s.repeat_interleave(block_n, dim=0).repeat_interleave(block_k, dim=1)
+            ).to(dtype)
+            gate_up = torch.nn.functional.linear(hidden_states, w1_deq).float()
+            g, u = gate_up.chunk(2, dim=-1)
+            inter = (torch.nn.functional.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)).to(dtype)
+            ref = torch.nn.functional.linear(inter, w2_deq) + fused_out * 1.5
+
+            pw1 = torch.ops.sgl_kernel.convert_weight_packed(w1)
+            pw2 = torch.ops.sgl_kernel.convert_weight_packed(w2)
+            out = torch.ops.sgl_kernel.shared_expert_cpu(
+                hidden_states.clone(),
+                pw1,
+                pw2,
+                fused_out,
+                1.5,
+                True,
+                False,
+                True,
+                w1s,
+                w2s,
+                [block_n, block_k],
+                True,
+                limit,
+            )
+            torch.testing.assert_close(out, ref, atol=2e-1, rtol=5e-2)
+
+
 if __name__ == "__main__":
     unittest.main()
