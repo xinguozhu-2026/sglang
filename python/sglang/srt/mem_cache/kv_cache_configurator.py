@@ -706,7 +706,11 @@ class KVCacheConfigurator:
                 kv_sharded=self.kv_shard_rank is not None,
                 post_capture_active=self.post_capture_kv_active,
             )
-        if current_platform.is_cpu() and self.kv_cache_dtype == torch.float8_e4m3fn:
+        if (
+            current_platform.is_cpu()
+            and self.kv_cache_dtype == torch.float8_e4m3fn
+            and not is_deepseek_v4(self.model_config.hf_config)
+        ):
             if self.use_mla_backend:
                 raise ValueError("CPU FP8 KV cache is only supported for MHA.")
             if not cpu_has_amx_support():

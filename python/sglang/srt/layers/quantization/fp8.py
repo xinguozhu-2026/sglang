@@ -2284,7 +2284,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             fp4_block_k = 32
             if fp4_scale_dtype is None:
                 fp4_scale_dtype = (
-                    torch.float8_e8m0fnu if _use_aiter or is_xpu() else torch.float32
+                    torch.float8_e8m0fnu
+                    if _use_aiter or is_xpu() or _is_cpu
+                    else torch.float32
                 )
             w13_weight_scale = torch.nn.Parameter(
                 torch.ones(
@@ -2604,6 +2606,35 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 f"layer={getattr(layer, 'layer_id', None)}) cannot be combined "
                 f"with --moe-a2a-backend {a2a_backend.value!r}."
             )
+        if _is_cpu and self.is_fp4_expert:
+            quant_method = (
+                CPUQuantMethod.MXFP4_W4A8_INT8
+                if envs.SGLANG_ENABLE_CPU_MXFP4_W4A8.get()
+                else CPUQuantMethod.MXFP4_W4A16
+            )
+            layer.w13_weight.data = layer.w13_weight.data.view(torch.uint8)
+            layer.w2_weight.data = layer.w2_weight.data.view(torch.uint8)
+            layer.w13_weight_scale_inv.data = layer.w13_weight_scale_inv.data.view(
+                torch.uint8
+            )
+            layer.w2_weight_scale_inv.data = layer.w2_weight_scale_inv.data.view(
+                torch.uint8
+            )
+            _amx_process_weight_after_loading(
+                layer,
+                ["w13_weight", "w13_weight_scale_inv"],
+                None,
+                quant_method,
+            )
+            _amx_process_weight_after_loading(
+                layer,
+                ["w2_weight", "w2_weight_scale_inv"],
+                None,
+                quant_method,
+            )
+            if use_intel_amx_backend(layer):
+                layer.cpu_mxfp4_quant_method = int(quant_method)
+            return
         if _use_aiter and self.is_fp4_expert:
             if get_moe_a2a_backend().is_megamoe() and self.dequant_fp4_to_fp8:
                 raise ValueError(
@@ -4118,12 +4149,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 topk_weights,
                 topk_ids,
                 False,  # inplace See [Note] inplace should be False in fused_experts.
-                CPUQuantMethod.FP8_W8A16,
+                (
+                    layer.cpu_mxfp4_quant_method
+                    if self.is_fp4_expert
+                    else CPUQuantMethod.FP8_W8A16
+                ),
                 layer.w13_weight_scale_inv,  # w1_scale
                 layer.w2_weight_scale_inv,  # w2_scale
-                None,  # w1_zp
-                None,  # w2_zp
-                self.quant_config.weight_block_size,  # block_size
+                layer.w13_weight_shift if self.is_fp4_expert else None,  # w1_zp
+                layer.w2_weight_shift if self.is_fp4_expert else None,  # w2_zp
+                (
+                    None
+                    if self.is_fp4_expert
+                    else self.quant_config.weight_block_size
+                ),  # block_size
                 None,  # w1 bias
                 None,  # w3 bias
                 moe_runner_config.gemm1_alpha,  # alpha
