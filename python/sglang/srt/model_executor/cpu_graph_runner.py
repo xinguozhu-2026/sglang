@@ -585,6 +585,9 @@ def register_fake_ops(tp_size: int):
         "multimodal_rotary_embedding_cpu",
         "apply_multidimensional_rope_cpu",
         "store_cache_cpu",
+        "store_fp4_index_k_cpu",
+        "store_paged_kv_cpu",
+        "rmsnorm_rope_store_kv_cpu",
     ]
     for op in none_return_ops:
 
@@ -606,6 +609,7 @@ def register_fake_ops(tp_size: int):
         "gemma3_rmsnorm_cpu",
         "gemma4_rmsnorm_cpu",
         "sparse_attention_cpu",
+        "rope_fake_quant_fp4_cpu",
     ]:
 
         @register_cpu_compile_fake(op)
@@ -634,6 +638,10 @@ def register_fake_ops(tp_size: int):
             else scores.new_empty((0, 0), dtype=torch.int32)
         )
         return selected, published
+
+    @register_cpu_compile_fake("gather_dequant_fp4_index_k_cpu")
+    def _(cache, slots, page_size):
+        return cache.new_empty((slots.numel(), 128), dtype=torch.bfloat16)
 
     @register_cpu_compile_fake("fused_qk_rmsnorm_cpu")
     def _(q, k, *args, **kwargs):
