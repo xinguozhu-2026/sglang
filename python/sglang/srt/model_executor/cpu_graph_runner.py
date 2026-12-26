@@ -585,6 +585,9 @@ def register_fake_ops(tp_size: int):
         "multimodal_rotary_embedding_cpu",
         "apply_multidimensional_rope_cpu",
         "store_cache_cpu",
+        "store_fp4_index_k_cpu",
+        "store_paged_kv_cpu",
+        "rmsnorm_rope_store_kv_cpu",
     ]
     for op in none_return_ops:
 
@@ -605,11 +608,40 @@ def register_fake_ops(tp_size: int):
         "gemma_rmsnorm_cpu",
         "gemma3_rmsnorm_cpu",
         "gemma4_rmsnorm_cpu",
+        "sparse_attention_cpu",
+        "rope_fake_quant_fp4_cpu",
     ]:
 
         @register_cpu_compile_fake(op)
         def _(input, *args, **kwargs):
             return torch.empty_like(input)
+
+    @register_cpu_compile_fake("fp4_indexer_logits_cpu")
+    def _(q, weights, index_k_cache, slots, page_size):
+        return q.new_empty((q.shape[0], slots.numel()), dtype=torch.float32)
+
+    @register_cpu_compile_fake("indexer_select_topk_cpu")
+    def _(
+        scores,
+        slots,
+        lengths,
+        topk,
+        candidate_blocks,
+        candidate_block_size,
+        candidate_topk_blocks,
+    ):
+        t = scores.shape[0]
+        selected = scores.new_empty((t, topk), dtype=torch.long)
+        published = (
+            scores.new_empty((t, candidate_topk_blocks), dtype=torch.int32)
+            if candidate_topk_blocks > 0
+            else scores.new_empty((0, 0), dtype=torch.int32)
+        )
+        return selected, published
+
+    @register_cpu_compile_fake("gather_dequant_fp4_index_k_cpu")
+    def _(cache, slots, page_size):
+        return cache.new_empty((slots.numel(), 128), dtype=torch.bfloat16)
 
     @register_cpu_compile_fake("fused_qk_rmsnorm_cpu")
     def _(q, k, *args, **kwargs):
@@ -1033,6 +1065,17 @@ def register_fake_ops(tp_size: int):
     def _(mat1, mat2, scales2, block_size, bias, out_dtype, is_vnni, input_scale=None):
         n = mat2.shape[0] * mat2.shape[3] if mat2.ndim == 4 else mat2.shape[0]
         return mat1.new_empty((*mat1.shape[:-1], n), dtype=out_dtype)
+
+    @register_cpu_compile_fake("fp8_scaled_bmm_cpu")
+    def _(
+        mat1,
+        mat2,
+        scales2,
+        block_size,
+        out_dtype,
+        is_vnni=True,
+    ):
+        return mat1.new_empty(mat1.shape[0], mat1.shape[1], mat2.shape[1], dtype=out_dtype)
 
     @register_cpu_compile_fake("mxfp4_scaled_mm_cpu")
     def _(mat1, mat2, scales2, bias, is_vnni):

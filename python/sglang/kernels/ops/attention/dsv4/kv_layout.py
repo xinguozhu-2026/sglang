@@ -112,6 +112,18 @@ class KVLayout(str, enum.Enum):
         return self.data_bytes, page_size * self.data_bytes, self.scale_bytes
 
     @functools.cached_property
+    def layout_id(self) -> int:
+        """Integer enumerator matching ``sglang::deepseek_v4::KVLayout`` in C++."""
+        return {
+            KVLayout.V4: 0,
+            KVLayout.V41: 1,
+            KVLayout.V41_FP4: 2,
+            KVLayout.UNIFORM_FP8: 3,
+            KVLayout.V41_NEW: 4,
+            KVLayout.V41_FP4_NEW: 5,
+        }[self]
+
+    @functools.cached_property
     def cpp_name(self) -> str:
         """The C++ enumerator, for JIT template arguments. Bare, because it is
         also part of the JIT module name; the headers `using enum` it in."""
